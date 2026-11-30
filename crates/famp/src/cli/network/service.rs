@@ -444,6 +444,12 @@ mod tests {
             assert!(text.contains(needle), "missing {needle}");
         }
         assert_eq!(text.matches("IPAddressAllow=").count(), 4);
+        // The gateway orders itself after the broker. If its [Unit] section
+        // also ordered it against default.target, that would close a boot-time
+        // ordering cycle with its own WantedBy=default.target.
+        let (unit_section, _) = text.split_once("[Service]").unwrap_or_default();
+        assert!(unit_section.contains("After=famp-broker.service"));
+        assert!(!unit_section.contains("default.target"));
     }
 
     #[cfg(target_os = "macos")]

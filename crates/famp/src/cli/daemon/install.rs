@@ -480,7 +480,7 @@ pub(crate) fn generate_systemd_unit(
         }
     }
     Ok(format!(
-        "[Unit]\nDescription=FAMP Local Bus Broker\nAfter=default.target\n\
+        "[Unit]\nDescription=FAMP Local Bus Broker\n\
          StartLimitIntervalSec=1h\nStartLimitBurst=20\n\n\
          [Service]\nExecStart={famp_bin} broker --no-idle-exit\nRestart=always\n\
          RestartSec=5\nRestartSteps=5\nRestartMaxDelaySec=5min\nMemoryMax=256M\n\
@@ -672,6 +672,26 @@ mod tests {
             .path()
             .join(".config/systemd/user/famp-broker.service")
             .exists());
+    }
+
+    /// The broker unit is `WantedBy=default.target`, and a target is ordered
+    /// after the units it wants. `After=default.target` on the broker therefore
+    /// closes a cycle through any unit that is itself wanted by default.target
+    /// and ordered after the broker — the `famp network` gateway unit is — and
+    /// systemd breaks it at boot by deleting one start job (the gateway, on
+    /// every Linux host observed). The broker must not order itself against
+    /// default.target at all.
+    #[test]
+    fn systemd_unit_does_not_order_itself_after_default_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = executable_at(&dir.path().join("bin/famp"));
+        let unit = generate_systemd_unit(dir.path(), &selected).unwrap();
+        let (unit_section, _) = unit.split_once("[Service]").unwrap();
+        assert!(
+            !unit_section.contains("default.target"),
+            "[Unit] must not order the broker against default.target; got:\n{unit}"
+        );
+        assert!(unit.contains("[Install]\nWantedBy=default.target\n"));
     }
 
     /// The generated unit must carry supervision limits. `Restart=always`
