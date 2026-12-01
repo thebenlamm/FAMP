@@ -745,10 +745,16 @@ async fn main() {
         () = async {
             while egress_tasks.join_next().await.is_some() {}
         } => {
+            // Same as the ingress arm: a gateway that can no longer deliver
+            // must exit non-zero so the service manager restarts it.
             eprintln!("famp-gateway: all egress drain tasks exited");
+            std::process::exit(1);
         }
         () = run_relay_fetch_branch(&args, &identity_path, &registry, &keyring, &own_domain, &ingress_own_domain, &ingress_guard) => {
+            // Disabled relay-fetch never completes (`pending`), so reaching
+            // here means the configured loop gave up: a failure.
             eprintln!("famp-gateway: relay-fetch task exited");
+            std::process::exit(1);
         }
         _ = tokio::signal::ctrl_c() => {
             println!("famp-gateway: shutting down (ctrl_c)");
