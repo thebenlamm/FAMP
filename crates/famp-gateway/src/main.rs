@@ -733,9 +733,14 @@ async fn main() {
 
     tokio::select! {
         result = run_ingress(args.listen, &args.tls_cert, &args.tls_key, Arc::clone(&registry), Arc::clone(&keyring), Arc::clone(&ingress_own_domain), Arc::clone(&ingress_guard), Some(pairing_router), Some(args.recipient_allowlist.clone())) => {
-            if let Err(e) = result {
-                eprintln!("famp-gateway: ingress server exited: {e}");
+            // Exit non-zero: the service units restart the gateway only on
+            // failure, and a bind error at boot (e.g. os error 99 before the
+            // listen address exists) must be retried, not treated as a clean stop.
+            match result {
+                Err(e) => eprintln!("famp-gateway: ingress server exited: {e}"),
+                Ok(()) => eprintln!("famp-gateway: ingress server exited unexpectedly"),
             }
+            std::process::exit(1);
         }
         () = async {
             while egress_tasks.join_next().await.is_some() {}
