@@ -602,8 +602,19 @@ fn build_pairing_router_for(
     famp_gateway::pairing_ingress::build_pairing_router(pairing_state)
 }
 
+/// Exit status for the ctrl_c arm: a clean stop on the signal, but a failure
+/// if the listener could not be installed.
+fn ctrl_c_exit_code(signal: std::io::Result<()>) -> std::process::ExitCode {
+    if let Err(e) = signal {
+        eprintln!("famp-gateway: cannot listen for ctrl_c: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+    println!("famp-gateway: shutting down (ctrl_c)");
+    std::process::ExitCode::SUCCESS
+}
+
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let args = match parse_args(std::env::args()) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -731,23 +742,36 @@ async fn main() {
         &ingress_own_domain,
     );
 
+    // Each non-signal arm returns FAILURE (rather than calling
+    // `std::process::exit`) so `main` returns normally: the runtime shuts down
+    // and drops in-flight tasks, running RAII cleanup such as the pairing
+    // store's `StoreLock`, which unlinks its lock file on drop.
     tokio::select! {
         result = run_ingress(args.listen, &args.tls_cert, &args.tls_key, Arc::clone(&registry), Arc::clone(&keyring), Arc::clone(&ingress_own_domain), Arc::clone(&ingress_guard), Some(pairing_router), Some(args.recipient_allowlist.clone())) => {
-            if let Err(e) = result {
-                eprintln!("famp-gateway: ingress server exited: {e}");
+            // Exit non-zero: the service units restart the gateway only on
+            // failure, and a bind error at boot (e.g. os error 99 before the
+            // listen address exists) must be retried, not treated as a clean stop.
+            match result {
+                Err(e) => eprintln!("famp-gateway: ingress server exited: {e}"),
+                Ok(()) => eprintln!("famp-gateway: ingress server exited unexpectedly"),
             }
+            std::process::ExitCode::FAILURE
         }
         () = async {
             while egress_tasks.join_next().await.is_some() {}
         } => {
+            // Same as the ingress arm: a gateway that can no longer deliver
+            // must exit non-zero so the service manager restarts it.
             eprintln!("famp-gateway: all egress drain tasks exited");
+            std::process::ExitCode::FAILURE
         }
         () = run_relay_fetch_branch(&args, &identity_path, &registry, &keyring, &own_domain, &ingress_own_domain, &ingress_guard) => {
+            // Disabled relay-fetch never completes (`pending`), so reaching
+            // here means the configured loop gave up: a failure.
             eprintln!("famp-gateway: relay-fetch task exited");
+            std::process::ExitCode::FAILURE
         }
-        _ = tokio::signal::ctrl_c() => {
-            println!("famp-gateway: shutting down (ctrl_c)");
-        }
+        signal = tokio::signal::ctrl_c() => ctrl_c_exit_code(signal),
     }
 }
 
