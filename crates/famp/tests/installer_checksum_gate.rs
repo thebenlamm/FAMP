@@ -343,6 +343,14 @@ impl Drop for FixtureServer {
 }
 
 fn serve_one(mut stream: TcpStream, artifacts: &HashMap<String, Vec<u8>>) {
+    // On macOS/BSD an accepted socket inherits O_NONBLOCK from the
+    // nonblocking listener (Linux does not). Left nonblocking, `read_line`
+    // returns WouldBlock if the request has not arrived yet and we drop the
+    // connection unanswered: curl reports `(52) Empty reply from server`
+    // (issue #59). Force blocking so the 5 s read timeout below applies.
+    stream
+        .set_nonblocking(false)
+        .expect("set accepted fixture stream blocking");
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
