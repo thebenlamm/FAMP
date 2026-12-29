@@ -21,6 +21,11 @@ FAMP can use the installed Stop hook. Inspect the active path with
 `famp inspect wake --identity <name>`. Native wake retries temporary socket and broker failures. If the worker
 stops and releases its lock, the hook can take over at its next invocation.
 
+An unread notice can be repeated once, after 30 seconds, if the thread is
+idle. A newer message can earn a new notice after that interval. When
+native wake restores an identity after a broker restart, channel membership
+must be rejoined with `famp_join`.
+
 Codex can retain a thread after closing its window or switching with `/new`.
 A message during this grace period can start an unseen turn. Tests on Codex
 0.180.0 observed a roughly one-minute grace period. FAMP stops waking when

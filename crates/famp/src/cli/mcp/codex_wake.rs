@@ -10,6 +10,7 @@ use famp_bus::{BusErrorKind, BusMessage, BusReply, Origin};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::{client_async, tungstenite::Message, WebSocketStream};
@@ -32,6 +33,7 @@ pub struct NativeWake {
     binding: Option<Binding>,
     wakes: Arc<AtomicU64>,
     observed: Arc<AtomicU64>,
+    schedule: Arc<Mutex<NoticeSchedule>>,
 }
 
 #[derive(Clone)]
@@ -41,10 +43,47 @@ struct Binding {
     socket: PathBuf,
 }
 
+#[derive(Clone, Copy, Default)]
+struct NoticeSchedule {
+    generation: u64,
+    attempts: u8,
+    retry_at: Option<Instant>,
+}
+
+impl NoticeSchedule {
+    fn begin(&mut self, generation: u64, seen: u64, delay: Duration) -> Option<(Self, bool)> {
+        let new_generation = generation != self.generation;
+        let fresh = new_generation && seen >= self.generation;
+        let now = Instant::now();
+        if generation <= seen
+            || (!new_generation && self.attempts >= 2)
+            || ((!fresh || self.attempts >= 2)
+                && self.retry_at.is_some_and(|deadline| now < deadline))
+        {
+            return None;
+        }
+        let previous = *self;
+        if new_generation {
+            self.generation = generation;
+            self.attempts = 0;
+        }
+        // Reserve before sending so cancelling the worker during submission
+        // cannot erase an attempt that Codex may already have received.
+        self.attempts += 1;
+        self.retry_at = Some(now + delay);
+        Some((previous, fresh))
+    }
+
+    fn finish(&mut self, delay: Duration) {
+        self.retry_at = Some(Instant::now() + delay);
+    }
+}
+
 impl NativeWake {
     pub async fn stop(&mut self) {
         self.pause().await;
         self.binding = None;
+        *self.schedule.lock().await = NoticeSchedule::default();
         self.inbox_read(self.snapshot());
     }
 
@@ -99,6 +138,7 @@ impl NativeWake {
         let armed = lock.is_some();
         let wakes = Arc::clone(&self.wakes);
         let observed = Arc::clone(&self.observed);
+        let schedule = Arc::clone(&self.schedule);
         self.worker = Some(tokio::spawn(async move {
             let _lock = if let Some(lock) = lock {
                 lock
@@ -109,11 +149,19 @@ impl NativeWake {
                 lock
             };
             let bus = resolve_sock_path();
-            run_worker(&socket, &thread, &wakes, &observed, || async {
-                tokio::time::timeout(BUS_WAIT + RPC_TIMEOUT, await_mail(&bus, &identity))
-                    .await
-                    .map_err(io::Error::other)?
-            })
+            run_worker(
+                &socket,
+                &thread,
+                &wakes,
+                &observed,
+                &schedule,
+                NOTICE_RETRY,
+                || async {
+                    tokio::time::timeout(BUS_WAIT + RPC_TIMEOUT, await_mail(&bus, &identity))
+                        .await
+                        .map_err(io::Error::other)?
+                },
+            )
             .await;
         }));
         armed
@@ -211,13 +259,13 @@ async fn run_worker<F, Fut>(
     thread: &str,
     wakes: &AtomicU64,
     observed: &AtomicU64,
+    schedule: &Mutex<NoticeSchedule>,
+    retry_delay: Duration,
     mut wait: F,
 ) where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = io::Result<bool>>,
 {
-    let mut last_sent = 0;
-    let mut retry_at = Instant::now();
     let mut bus_backoff = MIN_BACKOFF;
     let mut notice_backoff = MIN_BACKOFF;
     let mut next_wait = Box::pin(wait());
@@ -247,20 +295,21 @@ async fn run_worker<F, Fut>(
             _ = tick.tick() => {
                 let generation = wakes.load(Ordering::Acquire);
                 let seen = observed.load(Ordering::Acquire);
-                if generation > seen {
-                    let fresh = generation > last_sent && seen >= last_sent;
-                    if Instant::now() < next_notice_attempt || (!fresh && Instant::now() < retry_at) {
-                        continue;
-                    }
-                    // Retry a previously sent notice only when the thread is idle.
+                let attempt = if Instant::now() >= next_notice_attempt {
+                    schedule.lock().await.begin(generation, seen, retry_delay)
+                } else {
+                    None
+                };
+                if let Some((previous, fresh)) = attempt {
+                    // Retry an unacknowledged notice only when the thread is idle.
                     match notify(socket, thread, !fresh).await {
                         Ok(Delivery::Sent) => {
-                            last_sent = generation;
+                            schedule.lock().await.finish(retry_delay);
                             notice_backoff = MIN_BACKOFF;
-                            retry_at = Instant::now() + NOTICE_RETRY;
                         }
                         Ok(Delivery::Deferred) => {
-                            next_notice_attempt = Instant::now() + if fresh { notice_backoff } else { NOTICE_RETRY };
+                            *schedule.lock().await = previous;
+                            next_notice_attempt = Instant::now() + if fresh { notice_backoff } else { retry_delay };
                             notice_backoff = (notice_backoff * 2).min(MAX_BACKOFF);
                         }
                         Ok(Delivery::Gone) => {
@@ -268,12 +317,10 @@ async fn run_worker<F, Fut>(
                             return;
                         }
                         Err(error) => {
-                            // A transport failure after submission may have delivered the
-                            // notice. Wait for idle before trying that generation again.
                             if error.get_ref().is_some_and(IoErrorInner::is::<AmbiguousDelivery>) {
-                                last_sent = generation;
-                                retry_at = Instant::now() + NOTICE_RETRY;
+                                schedule.lock().await.finish(retry_delay);
                             } else {
+                                *schedule.lock().await = previous;
                                 next_notice_attempt = Instant::now() + notice_backoff;
                             }
                             eprintln!("FAMP native Codex wake: notice deferred: {error}");
@@ -657,17 +704,26 @@ mod tests {
         let mut call = 0;
         let wakes = AtomicU64::new(0);
         let observed = AtomicU64::new(0);
-        let worker = run_worker(&fixture.socket, "thread", &wakes, &observed, || {
-            call += 1;
-            let call = call;
-            async move {
-                match call {
-                    1 => Err(io::Error::other("temporary broker error")),
-                    2 => Ok(true),
-                    _ => std::future::pending().await,
+        let schedule = Mutex::default();
+        let worker = run_worker(
+            &fixture.socket,
+            "thread",
+            &wakes,
+            &observed,
+            &schedule,
+            NOTICE_RETRY,
+            || {
+                call += 1;
+                let call = call;
+                async move {
+                    match call {
+                        1 => Err(io::Error::other("temporary broker error")),
+                        2 => Ok(true),
+                        _ => std::future::pending().await,
+                    }
                 }
-            }
-        });
+            },
+        );
         tokio::select! {
             () = worker => panic!("worker exited on transient broker error"),
             () = fixture.expect_notices(1) => {}
@@ -679,11 +735,18 @@ mod tests {
         let fixture = Fixture::new(false, false, false);
         let wakes = AtomicU64::new(0);
         let observed = AtomicU64::new(0);
+        let schedule = Mutex::default();
         let (send, receive) = tokio::sync::mpsc::unbounded_channel::<bool>();
         let receive = tokio::sync::Mutex::new(receive);
-        let worker = run_worker(&fixture.socket, "thread", &wakes, &observed, || async {
-            Ok(receive.lock().await.recv().await.expect("wake fixture"))
-        });
+        let worker = run_worker(
+            &fixture.socket,
+            "thread",
+            &wakes,
+            &observed,
+            &schedule,
+            NOTICE_RETRY,
+            || async { Ok(receive.lock().await.recv().await.expect("wake fixture")) },
+        );
         let test = async {
             send.send(true).unwrap();
             fixture.expect_notices(1).await;
@@ -696,5 +759,87 @@ mod tests {
             fixture.expect_notices(2).await;
         };
         tokio::select! { () = worker => panic!("worker exited"), () = test => {} }
+    }
+
+    fn start_reminder_worker(
+        socket: PathBuf,
+        wakes: Arc<AtomicU64>,
+        observed: Arc<AtomicU64>,
+        delay: Duration,
+        schedule: Arc<Mutex<NoticeSchedule>>,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            run_worker(
+                &socket,
+                "thread",
+                &wakes,
+                &observed,
+                &schedule,
+                delay,
+                std::future::pending,
+            )
+            .await;
+        })
+    }
+
+    #[tokio::test]
+    async fn unread_notice_is_submitted_exactly_twice() {
+        let fixture = Fixture::new(false, false, false);
+        let worker = start_reminder_worker(
+            fixture.socket.clone(),
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicU64::new(0)),
+            Duration::from_millis(350),
+            Arc::default(),
+        );
+        fixture.expect_notices(2).await;
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        worker.abort();
+        assert_eq!(fixture.starts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn newer_message_reopens_budget_after_reminder_is_spent() {
+        let fixture = Fixture::new(false, false, false);
+        let wakes = Arc::new(AtomicU64::new(1));
+        let worker = start_reminder_worker(
+            fixture.socket.clone(),
+            Arc::clone(&wakes),
+            Arc::new(AtomicU64::new(0)),
+            Duration::from_millis(350),
+            Arc::default(),
+        );
+        fixture.expect_notices(2).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let before = fixture.starts.load(Ordering::Relaxed);
+        wakes.store(2, Ordering::Release);
+        fixture.expect_notices(3).await;
+        worker.abort();
+        assert_eq!(before, 2, "the next submission needs a newer message");
+        assert_eq!(fixture.starts.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn pause_resume_does_not_send_an_extra_notice() {
+        let fixture = Fixture::new(false, false, false);
+        let wakes = Arc::new(AtomicU64::new(1));
+        let observed = Arc::new(AtomicU64::new(0));
+        let delay = Duration::from_secs(2);
+        let schedule = Arc::new(Mutex::default());
+        let worker = start_reminder_worker(
+            fixture.socket.clone(),
+            Arc::clone(&wakes),
+            Arc::clone(&observed),
+            delay,
+            Arc::clone(&schedule),
+        );
+        fixture.expect_notices(1).await;
+        worker.abort();
+        let _ = worker.await;
+        let resumed =
+            start_reminder_worker(fixture.socket.clone(), wakes, observed, delay, schedule);
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        resumed.abort();
+        assert_eq!(fixture.starts.load(Ordering::Relaxed), 1);
     }
 }

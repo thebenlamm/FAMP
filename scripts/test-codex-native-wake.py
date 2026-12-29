@@ -458,6 +458,12 @@ with (
                 )
             finally:
                 reader.close()
+            membership = tool(receiver, "famp_join", {"channel": "wake-fixture"})
+            assert not membership.get("isError"), membership
+            before_restart = tool(receiver, "famp_whoami", {})
+            assert json.loads(before_restart["content"][0]["text"])["joined"], (
+                before_restart
+            )
             broker.terminate()
             broker.wait(timeout=5)
             broker = subprocess.Popen(
@@ -490,6 +496,12 @@ with (
                 return '"name":"wake-probe"' in sessions.stdout
 
             until(receiver_registered, "native worker did not restore its registration")
+            after_restart = tool(receiver, "famp_whoami", {})
+            recovered = json.loads(after_restart["content"][0]["text"])
+            assert recovered["active"] == "wake-probe" and recovered["joined"] == [], (
+                recovered
+            )
+            print("PASS: restored registration has no channel memberships", flush=True)
             new_sender = start()
             tool(
                 new_sender,

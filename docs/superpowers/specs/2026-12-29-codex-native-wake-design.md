@@ -71,11 +71,14 @@ the initial guarantee.
 Keep one in-memory pending notice generation driven by eligible Local-origin wakes.
 A successful inbox read acknowledges the generation present at the start of the call,
 including reads with an explicit offset. A newer generation stays pending and is sent as
-soon as the earlier generation is acknowledged. An ignored notice can be repeated after
-30 seconds while the thread is idle.
+soon as the earlier generation is acknowledged. An ignored notice can be repeated once
+after 30 seconds while the thread is idle. After two submissions, wait for a newer
+generation and observe the retry delay. Explicit await pause and resume preserve both
+the submission count and the deadline. An ambiguous submission consumes an attempt.
 
 Retry temporary broker and app-server failures with bounded backoff. Restore the MCP
 registration on a new connection after the broker confirms the identity is absent.
+Channel membership is connection state and must be rejoined after a broker restart.
 After ambiguous submission, defer retry until the thread is idle and the notice
 interval has passed. After an explicit RPC rejection, retry with a fresh target when
 the turn has changed. Use a one-turn, item-free query for an active target. Process exit can lose a pending notice because
