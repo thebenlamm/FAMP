@@ -458,8 +458,14 @@ async fn dispatch_with_native_wake(
     }
 
     let inbox_generation = native_wake.snapshot();
+    if name == "famp_await" {
+        native_wake.pause().await;
+        let result = dispatch_tool(local_root, name, input).await;
+        let _ = native_wake.resume();
+        return result;
+    }
     let mut value = dispatch_tool(local_root, name, input).await?;
-    if name == "famp_inbox" && input["since"].as_u64().unwrap_or(0) == 0 {
+    if inbox_clears_notice(name, input) {
         native_wake.inbox_read(inbox_generation);
     }
     if changes_binding {
@@ -571,5 +577,20 @@ mod tests {
                 "expected tool descriptor {name:?} missing from tool_descriptors(); got {names:?}"
             );
         }
+    }
+}
+
+fn inbox_clears_notice(name: &str, _input: &serde_json::Value) -> bool {
+    name == "famp_inbox"
+}
+
+#[cfg(test)]
+mod native_wake_inbox_tests {
+    #[test]
+    fn offset_inbox_read_clears_notice() {
+        assert!(super::inbox_clears_notice(
+            "famp_inbox",
+            &serde_json::json!({"since":42})
+        ));
     }
 }

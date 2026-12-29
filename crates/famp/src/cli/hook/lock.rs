@@ -50,7 +50,14 @@ impl StopAwaitLock {
             .truncate(false)
             .open(root.join(format!("{identity}.lock")))
             .ok()?;
-        file.try_lock().ok()?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                file.try_lock().ok()?;
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
         file.set_len(0).ok()?;
         Some(Self { file })
     }

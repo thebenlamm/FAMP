@@ -40,20 +40,26 @@ When the agent registers with listen on, `famp mcp`:
 4. on a Local-origin message, sends the fixed notice: `turn/start` if idle, `turn/steer` if active.
 
 This process already holds the identity, knows the listen setting and belongs to one thread. That
-removes the need for thread discovery, polling, a separate service, and cleanup of leftover adapters.
+removes the need for thread discovery and a separate service. The worker checks
+thread liveness on its own bounded wait intervals.
 
 `listen` keeps its meaning: on means wake me, off means do not. Re-registering or switching listen
 off changes the wait in the same process.
 
 ### D2: coordinate native wake and the Stop hook
 
-Use the existing `StopAwaitLock` call site and replace its PID-based ownership with an OS-backed file lock shared by both paths. Keep the lock file in place so contenders always lock the same inode. Acquire before arming
-a broker wait and hold until the wait has been cancelled or drained. A busy lock means the
+Both paths share an OS-backed file lock through `StopAwaitLock`. Keep the file in
+place so contenders always lock the same inode. Hold the lock from before the broker
+wait begins until the wait completes or is cancelled. A busy lock means the
 Stop hook returns immediately, or native wake retries acquisition after the hook exits.
 If native wake fails after a hook has already returned, fallback applies at the next Stop
 hook invocation. Do not promise immediate fallback while a thread is idle.
 
-Use a second broker connection with `bind_as`, like the Stop hook. Arm it before returning a successful registration on the native path, so the registering turn cannot hand control to the Stop hook first. Bound activation time and expose degraded state if native activation fails. Manual CLI proxy waiters can still compete for the canonical holder’s cursor.
+Use a second broker connection with `bind_as`, like the Stop hook. Acquire the lock
+before returning a registration that reports native readiness. Bound activation time
+and retry a busy lock in the background. Pause the worker during an explicit MCP
+`famp_await` so that call can use the broker cursor. Separate CLI proxy waiters can
+still compete for it.
 
 On rebind, listen-off, disconnect, or thread unload, cancel and drain the old wait before
 releasing the lock. Check the binding generation and loaded-thread state immediately
@@ -63,13 +69,16 @@ the initial guarantee.
 ### D3: recover a notification without replaying the inbox
 
 Keep one in-memory pending notice generation driven by eligible Local-origin wakes.
-Clear it only when a successful inbox read started after that generation and covered the
-relevant mailbox. A newer wake during the inbox call stays pending. A failed or explicitly
-offset-limited read does not clear the pending notice by default.
+A successful inbox read acknowledges the generation present at the start of the call,
+including reads with an explicit offset. A newer generation stays pending and is sent as
+soon as the earlier generation is acknowledged. An ignored notice can be repeated after
+30 seconds while the thread is idle.
 
-Retry failures known to occur before submission with bounded backoff. After ambiguous
-submission, release the wake lock and leave the mail available for inbox reads and
-Stop-hook fallback. Process exit can lose a pending notice because
+Retry temporary broker and app-server failures with bounded backoff. Restore the MCP
+registration on a new connection after the broker confirms the identity is absent.
+After ambiguous submission, defer retry until the thread is idle and the notice
+interval has passed. After an explicit RPC rejection, retry with a fresh target when
+the turn has changed. Use a one-turn, item-free query for an active target. Process exit can lose a pending notice because
 the broker may already have advanced the await cursor. Mail remains in the inbox.
 
 ### D4: turning on the shared server
@@ -135,5 +144,5 @@ verified from the FAMP checkout.
 4. Two windows in one folder: each message reaches only its own window.
 5. `listen:false`: never woken.
 6. Shared server off: today's behaviour, and `famp inspect wake` says why.
-7. Shared server killed while waiting: mail remains in the inbox. When the host can be queried, inspect wake reports degraded mode. The Stop hook can take over at the next invocation, with no immediate idle fallback.
+7. Temporarily lose the shared socket during a wait: mail remains in the inbox and the worker can submit the pending notice when the socket returns. A confirmed unloaded thread relinquishes the Stop-hook lock.
 8. Close or switch away from the window. A notice can start a turn during the unload grace period. After unload, no turn starts on the old thread.
