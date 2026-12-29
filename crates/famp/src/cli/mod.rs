@@ -20,6 +20,7 @@ pub mod join;
 pub mod leave;
 pub mod listen_wake;
 pub mod mcp;
+pub mod network;
 pub mod own_domain;
 pub mod pair;
 pub mod paths;
@@ -40,7 +41,7 @@ pub use error::CliError;
 /// Display banner shown in `famp --help` and in the `version_strings_unified` test.
 /// D-06, D-07: milestone-aligned display version (0.11.0) paired with spec version (v0.5.2).
 /// Do NOT wire this to `BUS_PROTO_VERSION` or `FAMP_SPEC_VERSION` — three separate axes.
-const BANNER_ABOUT: &str = "FAMP 1.1.0-rc.2 (spec v0.5.2)";
+const BANNER_ABOUT: &str = "FAMP 1.1.0-rc.3 (spec v0.5.2)";
 
 #[derive(Parser, Debug)]
 #[command(name = "famp", version, about = BANNER_ABOUT)]
@@ -51,6 +52,12 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Connect this computer and SSH hosts into a trusted FAMP mesh.
+    Connect(network::ConnectArgs),
+    /// Check broker, federation transport, and agent attendance (read-only).
+    Doctor(network::DoctorArgs),
+    /// Manage the public cards and gateway behind setup/connect.
+    Network(network::NetworkArgs),
     /// Install Claude Code integration: writes user-scope MCP entry to
     /// `~/.claude.json`, drops 7 slash-command files into
     /// `~/.claude/commands/`, merges a Stop hook into
@@ -207,6 +214,9 @@ where
 /// Top-level CLI dispatcher. Called from `bin/famp.rs`.
 pub fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
+        Commands::Connect(args) => network::connect::run(&args),
+        Commands::Doctor(args) => block_on_async(network::doctor::run(args)),
+        Commands::Network(args) => network::run(args),
         // Sync arms (no tokio runtime needed).
         Commands::InstallClaudeCode(args) => install::claude_code::run(args),
         Commands::UninstallClaudeCode(args) => uninstall::claude_code::run(args),
@@ -248,15 +258,15 @@ mod tests {
     /// 1.0.0 for the v1.0 federation milestone.
     #[test]
     fn version_strings_unified() {
-        // clap reads CARGO_PKG_VERSION at compile time — pin to 1.1.0-rc.2.
+        // clap reads CARGO_PKG_VERSION at compile time — pin to 1.1.0-rc.3.
         assert_eq!(
             env!("CARGO_PKG_VERSION"),
-            "1.1.0-rc.2",
-            "workspace version must be 1.1.0-rc.2"
+            "1.1.0-rc.3",
+            "workspace version must be 1.1.0-rc.3"
         );
         assert!(
-            BANNER_ABOUT.contains("1.1.0-rc.2"),
-            "banner must contain 1.1.0-rc.2; got: {BANNER_ABOUT}"
+            BANNER_ABOUT.contains("1.1.0-rc.3"),
+            "banner must contain 1.1.0-rc.3; got: {BANNER_ABOUT}"
         );
         assert!(
             BANNER_ABOUT.contains("spec v0.5.2"),

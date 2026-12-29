@@ -20,10 +20,11 @@
 //! mutation. A cheap-to-send request can therefore never force an
 //! expensive Ed25519 verify (D-09) — see
 //! `cheap_checks_reject_before_signature_verify_ever_runs` in this
-//! module's test suite for the pinned proof. The registry lock is held
-//! only for the single delivery `send_recv` call, mirroring 09-02
-//! egress's shared-connection contract so neither direction starves the
-//! other on the same backed principal's UDS connection.
+//! module's test suite for the pinned proof. A delivery holds only the
+//! SENDER's own connection lock for its single `send_recv` call (the
+//! registry lock only for the lookup), mirroring 09-02 egress's
+//! shared-connection contract so neither direction starves the other on
+//! the same backed principal's UDS connection.
 
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -31,7 +32,7 @@ use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{ConnectInfo, Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
     routing::post,
@@ -47,7 +48,7 @@ use tokio::sync::Mutex;
 use tower::ServiceBuilder;
 
 use crate::error::RejectReason;
-use crate::ingress_guard::{self, GuardInput, GuardReject, IngressGuard};
+use crate::ingress_guard::{self, GuardInput, GuardReject, IngressGuard, Source};
 use crate::registry::GatewayRegistry;
 use crate::verify::verify_inbound_any;
 
@@ -91,6 +92,13 @@ pub struct GatewayIngressState {
     /// call per request, mirroring the registry lock's short-hold
     /// contract below.
     guard: Arc<Mutex<IngressGuard>>,
+    /// W0: when set, a verified message is delivered only to a recipient name
+    /// listed in this file (default deny; read on every delivery). `None` keeps
+    /// the v1.0 behavior of delivering to any name the sender addresses.
+    recipient_allowlist: Option<Arc<std::path::PathBuf>>,
+    /// How long a request waits for its delivery before answering 504. The delivery
+    /// itself is never cancelled (see `deliver`).
+    delivery_timeout: std::time::Duration,
 }
 
 impl GatewayIngressState {
@@ -111,7 +119,23 @@ impl GatewayIngressState {
             keyring,
             own_domain,
             guard,
+            recipient_allowlist: None,
+            delivery_timeout: DELIVERY_TIMEOUT,
         }
+    }
+
+    /// Override how long a request waits for its delivery (tests shorten it).
+    #[must_use]
+    pub const fn with_delivery_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.delivery_timeout = timeout;
+        self
+    }
+
+    /// Enforce the W0 recipient allowlist at `path` (see `recipient_allowlist`).
+    #[must_use]
+    pub fn with_recipient_allowlist(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.recipient_allowlist = path.map(Arc::new);
+        self
     }
 }
 
@@ -150,7 +174,51 @@ pub fn build_gateway_router(
     guard: Arc<Mutex<IngressGuard>>,
     pairing_router: Option<Router>,
 ) -> Router {
-    let state = GatewayIngressState::new(registry, keyring, own_domain, guard);
+    build_gateway_router_with(
+        registry,
+        keyring,
+        own_domain,
+        guard,
+        pairing_router,
+        RouterOptions::default(),
+    )
+}
+
+/// Optional behavior for [`build_gateway_router_with`].
+#[derive(Clone, Debug)]
+pub struct RouterOptions {
+    /// Overall time allowed to receive a request body.
+    pub body_timeout: std::time::Duration,
+    /// W0 recipient allowlist file. `None` means DENY EVERY RECIPIENT (fail closed):
+    /// there is deliberately no way to switch the check off.
+    pub recipient_allowlist: Option<std::path::PathBuf>,
+    /// How long a request waits for its delivery before answering 504.
+    pub delivery_timeout: std::time::Duration,
+}
+
+impl Default for RouterOptions {
+    fn default() -> Self {
+        Self {
+            body_timeout: BODY_READ_TIMEOUT,
+            recipient_allowlist: None,
+            delivery_timeout: DELIVERY_TIMEOUT,
+        }
+    }
+}
+
+/// [`build_gateway_router`] with explicit [`RouterOptions`].
+pub fn build_gateway_router_with(
+    registry: Arc<Mutex<GatewayRegistry>>,
+    keyring: Arc<Keyring>,
+    own_domain: Arc<str>,
+    guard: Arc<Mutex<IngressGuard>>,
+    pairing_router: Option<Router>,
+    options: RouterOptions,
+) -> Router {
+    let body_timeout = options.body_timeout;
+    let state = GatewayIngressState::new(registry, keyring, own_domain, guard)
+        .with_recipient_allowlist(options.recipient_allowlist)
+        .with_delivery_timeout(options.delivery_timeout);
     let router = Router::new()
         .route(INBOX_ROUTE, post(inbox_handler))
         .with_state(state);
@@ -159,7 +227,71 @@ pub fn build_gateway_router(
         None => router,
     };
     router
+        .layer(axum::middleware::from_fn(move |req, next| {
+            bound_body_read(body_timeout, req, next)
+        }))
         .layer(ServiceBuilder::new().layer(tower_http::limit::RequestBodyLimitLayer::new(ONE_MIB)))
+}
+
+/// True when `e` (or a source of it) is the body-limit layer's overflow error,
+/// which the body-limit layer reports as 413 when a handler's extractor reads it.
+fn is_length_limit(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err
+            .downcast_ref::<http_body_util::LengthLimitError>()
+            .is_some()
+        {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
+}
+
+/// How long a request waits for the local bus to accept a verified message.
+pub const DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Overall time allowed to receive a request body. A client that drips bytes
+/// (so no per-read inactivity timer ever fires) is cut off here.
+pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Collect the whole body under a deadline BEFORE any handler runs.
+///
+/// Deliberately NOT a `TimeoutLayer` around the handler: `deliver` writes a
+/// frame on a shared per-principal bus connection and then reads the reply, so
+/// cancelling it between the two would leave an unread reply for the next
+/// delivery. Only the body read is bounded; the handler is never cancelled.
+async fn bound_body_read(
+    timeout: std::time::Duration,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    match tokio::time::timeout(timeout, axum::body::to_bytes(body, ONE_MIB)).await {
+        Ok(Ok(bytes)) => {
+            next.run(axum::extract::Request::from_parts(
+                parts,
+                axum::body::Body::from(bytes),
+            ))
+            .await
+        }
+        Ok(Err(e)) if is_length_limit(&e) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "payload_too_large", "detail": "request body exceeds the size limit" })),
+        )
+            .into_response(),
+        Ok(Err(_)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "bad_request", "detail": "request body could not be read" })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(serde_json::json!({ "error": "request_timeout", "detail": "request body not received in time" })),
+        )
+            .into_response(),
+    }
 }
 
 /// `envelope_sender` mirrors the 6-arm match in
@@ -263,6 +395,14 @@ pub(crate) enum IngressError {
     RevokedKey { principal: Principal },
     #[error("verified sender is not backed by this gateway")]
     SenderNotBacked,
+    /// W0: the recipient name is not on this box's allowlist (or the allowlist
+    /// could not be read). One fixed external response for every cause.
+    #[error("recipient is not accepting messages")]
+    RecipientNotAllowed,
+    /// The local bus did not accept the message in time. The delivery is NOT
+    /// cancelled and may still complete, so the sender must not assume it failed.
+    #[error("delivery did not finish in time")]
+    DeliveryTimeout,
     /// T-11-23: the envelope's signed `to` does not match the URL-path
     /// recipient — the sender addressed someone else and the path must
     /// not override the signature. Distinct from `ForeignDomain` (below)
@@ -336,29 +476,95 @@ pub(crate) enum IngressError {
 }
 
 impl IntoResponse for IngressError {
+    /// External responses carry a fixed slug and fixed text: never the claimed
+    /// principal, a key's validity window, or this host's clock, so an
+    /// unauthenticated caller learns nothing beyond the status. The three
+    /// key-state failures (no pin, expired, revoked) share ONE slug so the
+    /// response does not reveal whether a key exists. The specifics go to the
+    /// operator log only. The payload is never echoed.
     fn into_response(self) -> Response {
-        let (code, slug) = match &self {
-            Self::BadPrincipal => (StatusCode::BAD_REQUEST, "bad_principal"),
-            Self::InvalidSignature => (StatusCode::BAD_REQUEST, "invalid_signature"),
-            Self::UnpinnedKey { .. } => (StatusCode::FORBIDDEN, "unpinned_key"),
-            Self::ExpiredKey { .. } => (StatusCode::FORBIDDEN, "expired_key"),
-            Self::RevokedKey { .. } => (StatusCode::FORBIDDEN, "revoked_key"),
-            Self::SenderNotBacked => (StatusCode::BAD_GATEWAY, "sender_not_backed"),
-            Self::MisaddressedRecipient { .. } => {
-                (StatusCode::BAD_REQUEST, "misaddressed_recipient")
+        let (code, slug, detail) = match &self {
+            Self::BadPrincipal => (
+                StatusCode::BAD_REQUEST,
+                "bad_principal",
+                "invalid recipient",
+            ),
+            Self::InvalidSignature => (
+                StatusCode::BAD_REQUEST,
+                "invalid_signature",
+                "signature verification failed",
+            ),
+            Self::UnpinnedKey { .. } | Self::ExpiredKey { .. } | Self::RevokedKey { .. } => {
+                // Operator log only; see the doc comment above.
+                eprintln!("famp-gateway: ingress: rejected — {self}");
+                (
+                    StatusCode::FORBIDDEN,
+                    "unpinned_key",
+                    "sender is not trusted",
+                )
             }
-            Self::ForeignDomain { .. } => (StatusCode::FORBIDDEN, "foreign_domain"),
-            Self::MalformedFederationFields => {
-                (StatusCode::BAD_REQUEST, "malformed_federation_fields")
-            }
-            Self::BadEnvelopeShape => (StatusCode::BAD_REQUEST, "bad_envelope_shape"),
-            Self::StaleTimestamp { .. } => (StatusCode::BAD_REQUEST, "stale_timestamp"),
-            Self::ReplayedNonce { .. } => (StatusCode::BAD_REQUEST, "replayed_nonce"),
-            Self::MissingNonce { .. } => (StatusCode::BAD_REQUEST, "missing_nonce"),
-            Self::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-            Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            Self::SenderNotBacked => (
+                StatusCode::BAD_GATEWAY,
+                "sender_not_backed",
+                "sender is not served by this gateway",
+            ),
+            Self::RecipientNotAllowed => (
+                StatusCode::FORBIDDEN,
+                "recipient_not_allowed",
+                "recipient is not accepting messages",
+            ),
+            Self::DeliveryTimeout => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "delivery_timeout",
+                "delivery did not finish in time",
+            ),
+            Self::MisaddressedRecipient { .. } => (
+                StatusCode::BAD_REQUEST,
+                "misaddressed_recipient",
+                "recipient does not match the signed envelope",
+            ),
+            Self::ForeignDomain { .. } => (
+                StatusCode::FORBIDDEN,
+                "foreign_domain",
+                "recipient domain is not served here",
+            ),
+            Self::MalformedFederationFields => (
+                StatusCode::BAD_REQUEST,
+                "malformed_federation_fields",
+                "federation fields are malformed",
+            ),
+            Self::BadEnvelopeShape => (
+                StatusCode::BAD_REQUEST,
+                "bad_envelope_shape",
+                "envelope is malformed",
+            ),
+            Self::StaleTimestamp { .. } => (
+                StatusCode::BAD_REQUEST,
+                "stale_timestamp",
+                "envelope timestamp is outside the accepted window",
+            ),
+            Self::ReplayedNonce { .. } => (
+                StatusCode::BAD_REQUEST,
+                "replayed_nonce",
+                "envelope was already received",
+            ),
+            Self::MissingNonce { .. } => (
+                StatusCode::BAD_REQUEST,
+                "missing_nonce",
+                "envelope has no nonce",
+            ),
+            Self::RateLimited { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many requests",
+            ),
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error",
+            ),
         };
-        let body = serde_json::json!({ "error": slug, "detail": self.to_string() });
+        let body = serde_json::json!({ "error": slug, "detail": detail });
         (code, Json(body)).into_response()
     }
 }
@@ -441,16 +647,27 @@ fn ingress_error_for_guard(reject: GuardReject) -> IngressError {
 async fn inbox_handler(
     Path(principal_str): Path<String>,
     State(state): State<GatewayIngressState>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> impl IntoResponse {
     let Ok(recipient) = Principal::from_str(&principal_str) else {
         return IngressError::BadPrincipal.into_response();
     };
+    // `serve_std_listener` always supplies the peer address; `Unknown` only
+    // happens when the router is driven without a socket (unit tests).
+    let source = source_of(connect);
 
-    match ingest_inbound(&recipient, &body, &state).await {
+    match ingest_inbound_from(&recipient, &body, &state, &source).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(e) => e.into_response(),
     }
+}
+
+/// The request's [`Source`]: its peer address when the server supplied one.
+fn source_of(connect: Option<Extension<ConnectInfo<SocketAddr>>>) -> Source {
+    connect.map_or(Source::Unknown, |Extension(ConnectInfo(addr))| {
+        Source::Ip(addr.ip())
+    })
 }
 
 /// THE single ingest core (Task 1, INGR-01/INGR-05): wire bytes in,
@@ -472,8 +689,18 @@ pub(crate) async fn ingest_inbound(
     body: &[u8],
     state: &GatewayIngressState,
 ) -> Result<(), IngressError> {
+    ingest_inbound_from(recipient, body, state, &Source::Relay).await
+}
+
+/// [`ingest_inbound`] for a request whose [`Source`] is known (the HTTP handler).
+pub(crate) async fn ingest_inbound_from(
+    recipient: &Principal,
+    body: &[u8],
+    state: &GatewayIngressState,
+    source: &Source,
+) -> Result<(), IngressError> {
     let now = crate::clock::now_canonical_utc();
-    ingest_inbound_at(recipient, body, state, &now).await
+    ingest_inbound_at(recipient, body, state, &now, source).await
 }
 
 /// `now`-injected core of [`ingest_inbound`] (T-15-10 convention: `now`
@@ -490,7 +717,18 @@ async fn ingest_inbound_at(
     body: &[u8],
     state: &GatewayIngressState,
     now: &str,
+    source: &Source,
 ) -> Result<(), IngressError> {
+    // The only budget charged before verification, and before the body is even
+    // parsed: per SOURCE, never per claimed sender name.
+    {
+        let mut guard = state.guard.lock().await;
+        ingress_guard::admit_source(&mut guard, source, now).map_err(|reject| {
+            log_reject(&reject);
+            ingress_error_for_guard(reject)
+        })?;
+    }
+
     let peeked = ingress_guard::peek_guard_fields(body).map_err(|reject| {
         eprintln!(
             "famp-gateway: ingress: rejected — pre-verify peek failed (malformed envelope shape)"
@@ -498,11 +736,20 @@ async fn ingest_inbound_at(
         ingress_error_for_guard(reject)
     })?;
 
-    // Short-hold: acquire, read, drop — no mutation, mirroring the
-    // delivery lock's contract below.
+    // Short-hold: acquire, read, drop — no mutation. The registry lock is only ever
+    // held for a lookup (never across a bus round trip, see `registry.rs`); the
+    // bound is defense in depth so no request can park here, before verification.
     let sender_is_backed = {
-        let registry = state.registry.lock().await;
-        registry.get(peeked.from.name()).is_some()
+        let registry = tokio::time::timeout(state.delivery_timeout, state.registry.lock())
+            .await
+            .map_err(|_| {
+                eprintln!(
+                    "famp-gateway: ingress: the sender registry stayed busy for {:?}; answering 504",
+                    state.delivery_timeout
+                );
+                IngressError::DeliveryTimeout
+            })?;
+        registry.backs(peeked.from.name())
     };
 
     let guard_input = GuardInput {
@@ -514,51 +761,7 @@ async fn ingest_inbound_at(
     {
         let mut guard = state.guard.lock().await;
         ingress_guard::run_cheap_gates(&guard_input, &mut guard).map_err(|reject| {
-            match &reject {
-                GuardReject::StaleTimestamp {
-                    ts,
-                    now: guard_now,
-                    skew_secs,
-                } => {
-                    eprintln!(
-                        "famp-gateway: ingress: rejected — stale timestamp ts={ts} now={guard_now} \
-                         skew_secs={skew_secs}"
-                    );
-                }
-                GuardReject::ReplayedNonce { principal, nonce } => {
-                    eprintln!(
-                        "famp-gateway: ingress: rejected — replayed nonce '{nonce}' from sender '{principal}'"
-                    );
-                }
-                GuardReject::MissingNonce { principal } => {
-                    eprintln!(
-                        "famp-gateway: ingress: rejected — sender '{principal}' submitted an envelope with no nonce"
-                    );
-                }
-                GuardReject::ForeignDomain { expected, got } => {
-                    eprintln!(
-                        "famp-gateway: ingress: rejected — envelope 'to' domain '{got}' != this \
-                         gateway's own-domain '{expected}' (pre-verify audience check)"
-                    );
-                }
-                GuardReject::SenderNotBacked { principal } => {
-                    eprintln!(
-                        "famp-gateway: ingress: rejected — sender '{principal}' is not backed by \
-                         this gateway (pre-verify audience check)"
-                    );
-                }
-                GuardReject::RateLimited {
-                    principal,
-                    limit,
-                    window_secs,
-                } => {
-                    eprintln!(
-                        "famp-gateway: ingress: rejected — sender '{principal}' exceeded \
-                         {limit} requests per {window_secs}s"
-                    );
-                }
-                GuardReject::BadEnvelopeShape => {}
-            }
+            log_reject(&reject);
             ingress_error_for_guard(reject)
         })?;
     }
@@ -568,10 +771,85 @@ async fn ingest_inbound_at(
     let envelope =
         verify_inbound_any(body, &state.keyring, now).map_err(ingress_error_for_reject)?;
 
+    // The signed `to` must match the URL's recipient BEFORE anything is recorded: a
+    // valid envelope posted to the wrong recipient URL must not use up its nonce, or
+    // the correct delivery would then be refused as a replay.
     check_audience_and_format(&envelope, recipient)?;
 
+    // The sender is now AUTHENTICATED: only from here may per-sender state
+    // (rate budget, replay record) change. The nonce was proven present above.
+    let nonce = peeked.nonce.as_deref().unwrap_or_default();
+    {
+        let mut guard = state.guard.lock().await;
+        ingress_guard::post_verify_gates(&mut guard, &peeked.from.to_string(), nonce, now)
+            .map_err(|reject| {
+                log_reject(&reject);
+                ingress_error_for_guard(reject)
+            })?;
+    }
+
+    // W0, read BEFORE the registry lock is taken: default deny, fail closed. With no
+    // allowlist configured every recipient is refused; there is no off switch.
+    let Some(path) = &state.recipient_allowlist else {
+        eprintln!(
+            "famp-gateway: ingress: dropped a verified message for '{}': no recipient allowlist is configured (default deny)",
+            recipient.name()
+        );
+        return Err(IngressError::RecipientNotAllowed);
+    };
+    if let Err(denied) = crate::recipient_allowlist::check(path, recipient.name()).await {
+        eprintln!(
+            "famp-gateway: ingress: dropped a verified message for '{}': {denied}",
+            recipient.name()
+        );
+        return Err(IngressError::RecipientNotAllowed);
+    }
+
     let sender = envelope_sender(&envelope).clone();
-    deliver(&sender, recipient, body, &state.registry).await
+    deliver(
+        &sender,
+        recipient,
+        body,
+        &state.registry,
+        state.delivery_timeout,
+    )
+    .await
+}
+
+/// Operator-facing log line for a guard reject (never sent to the caller).
+fn log_reject(reject: &GuardReject) {
+    match reject {
+        GuardReject::StaleTimestamp {
+            ts,
+            now: guard_now,
+            skew_secs,
+        } => eprintln!(
+            "famp-gateway: ingress: rejected — stale timestamp ts={ts} now={guard_now} \
+             skew_secs={skew_secs}"
+        ),
+        GuardReject::ReplayedNonce { principal, nonce } => eprintln!(
+            "famp-gateway: ingress: rejected — replayed nonce '{nonce}' from sender '{principal}'"
+        ),
+        GuardReject::MissingNonce { principal } => eprintln!(
+            "famp-gateway: ingress: rejected — sender '{principal}' submitted an envelope with no nonce"
+        ),
+        GuardReject::ForeignDomain { expected, got } => eprintln!(
+            "famp-gateway: ingress: rejected — envelope 'to' domain '{got}' != this \
+             gateway's own-domain '{expected}' (pre-verify audience check)"
+        ),
+        GuardReject::SenderNotBacked { principal } => eprintln!(
+            "famp-gateway: ingress: rejected — sender '{principal}' is not backed by \
+             this gateway (pre-verify audience check)"
+        ),
+        GuardReject::RateLimited {
+            principal,
+            limit,
+            window_secs,
+        } => eprintln!(
+            "famp-gateway: ingress: rejected — '{principal}' exceeded {limit} requests per {window_secs}s"
+        ),
+        GuardReject::BadEnvelopeShape => {}
+    }
 }
 
 /// F-1 (T-11-23/T-11-24/T-11-26): the gateway is authoritative ONLY for
@@ -619,6 +897,17 @@ fn check_audience_and_format(
     Ok(())
 }
 
+/// Tests only: the simulated slow-bus stall (always `None` outside tests).
+#[cfg(test)]
+const fn test_stall(registry: &GatewayRegistry) -> Option<std::time::Duration> {
+    registry.test_delivery_delay()
+}
+
+#[cfg(not(test))]
+const fn test_stall(_: &GatewayRegistry) -> Option<std::time::Duration> {
+    None
+}
+
 /// Content-transparent delivery of an already-verified envelope onto the
 /// local bus. Extracted from `inbox_handler` (Task 1) for the same
 /// `too_many_lines` reason as [`check_audience_and_format`] — behavior is
@@ -628,6 +917,7 @@ async fn deliver(
     recipient: &Principal,
     body: &[u8],
     registry: &Arc<Mutex<GatewayRegistry>>,
+    timeout: std::time::Duration,
 ) -> Result<(), IngressError> {
     // Content-transparent delivery: re-parse the already-verified,
     // already-strict-parsed bytes into a plain `Value` for `Send` — no
@@ -657,34 +947,60 @@ async fn deliver(
     // receiving side once it lands on the local bus.
     strip_relay_fields(&mut value);
 
-    // Registry lock held ONLY for this single delivery `send_recv` —
-    // acquired after verification succeeds, dropped immediately after,
-    // mirroring 09-02 egress's short-hold shared-connection contract so
-    // ingress and egress never starve each other on the same backed
-    // principal's connection.
-    let reply = {
-        let mut guard = registry.lock().await;
-        // Task 1 (17-03, INGR-04/D-22): `audience_check` already proved
-        // this sender is backed, pre-verify (`GuardReject::SenderNotBacked`)
-        // — a hostile "sender not backed" request never reaches this far
-        // anymore. This `else` branch is kept purely as defense-in-depth:
-        // reaching it now would mean the sender was backed when the guard
-        // chain ran but was concurrently de-registered before this lock
-        // was acquired, a benign race, not an attack surface.
-        let Some(principal) = guard.get_mut(sender.name()) else {
-            drop(guard);
-            return Err(IngressError::SenderNotBacked);
+    // The lookup, the wait for this sender's connection and the bus round trip all
+    // run in a SPAWNED task, never in the request's own future, so nothing between
+    // the nonce being recorded (before this call) and the bus `Send` can be
+    // cancelled by a client that disconnects: once a message is verified and its
+    // nonce recorded, it is delivered. `send_recv` writes a frame and then reads
+    // the reply on a connection shared with this sender's own egress loop (and
+    // its other deliveries), so if the request future were dropped between those
+    // two steps (hyper drops it on disconnect) the unread reply would be handed to
+    // the NEXT user of the connection. Only this sender's own users can make the
+    // task wait; other peers' loops cannot. The request waits `timeout` for the
+    // task; on expiry it answers 504 and the task keeps running to completion.
+    let registry = Arc::clone(registry);
+    let sender_name = sender.name().to_owned();
+    let recipient_name = recipient.name().to_owned();
+    let task = tokio::spawn(async move {
+        // The registry lock is held only for this lookup (see `registry.rs`).
+        // Task 1 (17-03, INGR-04/D-22): `audience_check` already proved this
+        // sender is backed, pre-verify (`GuardReject::SenderNotBacked`); a miss
+        // here is kept purely as defense-in-depth.
+        let (principal, stall) = {
+            let guard = registry.lock().await;
+            (guard.principal(&sender_name), test_stall(&guard))
         };
-        let reply = principal
-            .send_recv(BusMessage::Send {
-                to: Target::Agent {
-                    name: recipient.name().to_string(),
-                },
-                envelope: value,
-            })
-            .await;
-        drop(guard);
-        reply
+        let principal = principal?;
+        let mut connection = principal.lock().await;
+        if let Some(stall) = stall {
+            // Tests only: a slow local bus, with the connection held for the whole stall.
+            tokio::time::sleep(stall).await;
+        }
+        Some(
+            connection
+                .send_recv(BusMessage::Send {
+                    to: Target::Agent {
+                        name: recipient_name,
+                    },
+                    envelope: value,
+                })
+                .await,
+        )
+    });
+    let reply = match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(Some(reply))) => reply,
+        Ok(Ok(None)) => return Err(IngressError::SenderNotBacked),
+        Ok(Err(join_err)) => {
+            eprintln!("famp-gateway: ingress: delivery task failed: {join_err}");
+            return Err(IngressError::Internal);
+        }
+        Err(_) => {
+            eprintln!(
+                "famp-gateway: ingress: delivery to '{}' still pending after {timeout:?}; it keeps running",
+                recipient.name()
+            );
+            return Err(IngressError::DeliveryTimeout);
+        }
     };
 
     match reply {
@@ -736,6 +1052,7 @@ pub async fn run_ingress(
     own_domain: Arc<str>,
     guard: Arc<Mutex<IngressGuard>>,
     pairing_router: Option<Router>,
+    recipient_allowlist: Option<std::path::PathBuf>,
 ) -> std::io::Result<()> {
     let cert =
         famp_transport_http::tls::load_pem_cert(tls_cert_path).map_err(std::io::Error::other)?;
@@ -747,7 +1064,17 @@ pub async fn run_ingress(
     let listener = std::net::TcpListener::bind(listen_addr)?;
     listener.set_nonblocking(true)?;
 
-    let router = build_gateway_router(registry, keyring, own_domain, guard, pairing_router);
+    let router = build_gateway_router_with(
+        registry,
+        keyring,
+        own_domain,
+        guard,
+        pairing_router,
+        RouterOptions {
+            recipient_allowlist,
+            ..RouterOptions::default()
+        },
+    );
     let handle = famp_transport_http::tls_server::serve_std_listener(
         listener,
         router,
@@ -838,12 +1165,16 @@ mod tests {
     ) -> (Router, Arc<Mutex<GatewayRegistry>>) {
         let registry = Arc::new(Mutex::new(GatewayRegistry::default()));
         (
-            build_gateway_router(
+            build_gateway_router_with(
                 registry.clone(),
                 Arc::new(keyring),
                 Arc::from(own_domain),
                 Arc::new(Mutex::new(IngressGuard::new())),
                 None,
+                RouterOptions {
+                    recipient_allowlist: Some(crate::recipient_allowlist::test_allowlist()),
+                    ..RouterOptions::default()
+                },
             ),
             registry,
         )
@@ -865,7 +1196,7 @@ mod tests {
     /// so `GatewayRegistry::back` can register a REAL backed sender,
     /// letting these tests reach the gate they actually test.
     struct LiveBroker {
-        _tmp: tempfile::TempDir,
+        tmp: tempfile::TempDir,
         _shutdown: tokio::sync::oneshot::Sender<()>,
         _broker: tokio::task::JoinHandle<()>,
         sock: std::path::PathBuf,
@@ -897,7 +1228,7 @@ mod tests {
             // same in-process entry point).
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             Self {
-                _tmp: tmp,
+                tmp,
                 _shutdown: shutdown_tx,
                 _broker: broker,
                 sock,
@@ -921,12 +1252,16 @@ mod tests {
             .await
             .expect("back sender on in-process broker");
         let registry = Arc::new(Mutex::new(registry));
-        let router = build_gateway_router(
+        let router = build_gateway_router_with(
             registry.clone(),
             Arc::new(keyring),
             Arc::from(own_domain),
             Arc::new(Mutex::new(IngressGuard::new())),
             None,
+            RouterOptions {
+                recipient_allowlist: Some(crate::recipient_allowlist::test_allowlist()),
+                ..RouterOptions::default()
+            },
         );
         (router, registry, broker)
     }
@@ -952,7 +1287,8 @@ mod tests {
             Arc::new(keyring),
             Arc::from(own_domain),
             Arc::new(Mutex::new(IngressGuard::new())),
-        );
+        )
+        .with_recipient_allowlist(Some(crate::recipient_allowlist::test_allowlist()));
         (state, broker)
     }
 
@@ -1121,7 +1457,7 @@ mod tests {
             keyring.pin_tofu(from.clone(), sk.verifying_key()).unwrap();
             let (state, _broker) = state_with_backed_sender(keyring, "hostb.test", "oscar").await;
             let bytes = ack_bytes_with_ts(&sk, &from, &to, mk_ts(delta));
-            let result = ingest_inbound_at(&to, &bytes, &state, &base_now).await;
+            let result = ingest_inbound_at(&to, &bytes, &state, &base_now, &Source::Unknown).await;
             assert!(
                 result.is_ok(),
                 "delta {delta}s is within the inclusive skew window and, with a real backed \
@@ -1135,7 +1471,7 @@ mod tests {
             keyring.pin_tofu(from.clone(), sk.verifying_key()).unwrap();
             let (state, _broker) = state_with_backed_sender(keyring, "hostb.test", "oscar").await;
             let bytes = ack_bytes_with_ts(&sk, &from, &to, mk_ts(delta));
-            let result = ingest_inbound_at(&to, &bytes, &state, &base_now).await;
+            let result = ingest_inbound_at(&to, &bytes, &state, &base_now, &Source::Unknown).await;
             assert!(
                 matches!(result, Err(IngressError::StaleTimestamp { .. })),
                 "delta {delta}s is one second beyond the inclusive skew window, got {result:?}"
@@ -1260,13 +1596,13 @@ mod tests {
         );
         assert_eq!(registry3.lock().await.names().count(), 0);
 
-        // --- case 4 (17-02, INGR-02): a replay that is ALSO signed with
-        // the wrong key -> replayed_nonce, never invalid_signature. The
-        // first POST records the nonce (replay runs before verify,
-        // regardless of whether verify would ultimately succeed) and
-        // fails on signature as expected; the SECOND, identical POST
-        // must be rejected on the replay gate before signature
-        // verification runs again.
+        // --- case 4 (17-02 INGR-02, REVISED 2026-11-23): an envelope that FAILS
+        // signature verification must NOT be recorded as seen. It used to be
+        // (the nonce was recorded before verify), which let anyone who knew a
+        // real peer's name and a nonce poison it. A second POST of the same
+        // wrong-key bytes therefore surfaces invalid_signature again, never
+        // replayed_nonce. Replay of a VERIFIED envelope is pinned by
+        // `replayed_envelope_is_rejected_on_second_delivery_with_no_extra_registry_mutation`.
         let wrong_sk2 = FampSigningKey::from_bytes([52u8; 32]);
         let mut keyring_wrong2 = Keyring::new();
         keyring_wrong2
@@ -1289,8 +1625,8 @@ mod tests {
         let second_body = to_bytes(second.into_body(), usize::MAX).await.unwrap();
         let second_v: Value = serde_json::from_slice(&second_body).unwrap();
         assert_eq!(
-            second_v["error"], "replayed_nonce",
-            "replayed AND wrong-key case must surface replayed_nonce, never invalid_signature"
+            second_v["error"], "invalid_signature",
+            "a failed-verification envelope must not be recorded: its replay is still just a bad signature"
         );
         assert_eq!(registry4.lock().await.names().count(), 1);
 
@@ -1342,6 +1678,8 @@ mod tests {
         from: &Principal,
         to: &Principal,
     ) {
+        // REVISED 2026-11-23: the pre-verify budget is per SOURCE, not per
+        // claimed sender name (see `RateLimiter`'s supersession note).
         let wrong_sk = FampSigningKey::from_bytes([54u8; 32]);
         let mut keyring_wrong = Keyring::new();
         keyring_wrong
@@ -1349,14 +1687,14 @@ mod tests {
             .unwrap();
         let (router, registry, _broker) =
             router_with_backed_sender(keyring_wrong, "hostb.test", "oscar").await;
-        for i in 0..crate::ingress_guard::RATE_LIMIT_MAX_PER_WINDOW {
+        for i in 0..crate::ingress_guard::SOURCE_RATE_MAX_PER_WINDOW {
             let bytes = ack_bytes(sk, from, to);
             let resp = post_inbox(router.clone(), to, bytes).await;
             let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let v: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(
                 v["error"], "invalid_signature",
-                "request {i} within the rate limit must reach signature verification"
+                "request {i} within the source budget must reach signature verification"
             );
         }
         let over_limit_bytes = ack_bytes(sk, from, to);
@@ -1366,9 +1704,592 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             v["error"], "rate_limited",
-            "over-the-limit-AND-wrong-key case must reject on the CHEAP gate, never invalid_signature"
+            "over-the-source-budget-AND-wrong-key case must reject before signature verification"
         );
         assert_eq!(registry.lock().await.names().count(), 1);
+    }
+
+    // --- W0: recipient allowlist -------------------------------------------
+
+    async fn router_with_allowlist(
+        keyring: Keyring,
+        allowlist: &std::path::Path,
+    ) -> (Router, LiveBroker) {
+        let broker = LiveBroker::spawn().await;
+        let mut registry = GatewayRegistry::default();
+        registry
+            .back(&broker.sock, "oscar".to_owned())
+            .await
+            .expect("back sender on in-process broker");
+        let router = build_gateway_router_with(
+            Arc::new(Mutex::new(registry)),
+            Arc::new(keyring),
+            Arc::from("hostb.test"),
+            Arc::new(Mutex::new(IngressGuard::new())),
+            None,
+            RouterOptions {
+                recipient_allowlist: Some(allowlist.to_path_buf()),
+                ..RouterOptions::default()
+            },
+        );
+        (router, broker)
+    }
+
+    fn write_allowlist(path: &std::path::Path, text: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    async fn status_and_error(resp: Response) -> (StatusCode, Option<String>) {
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let err = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned));
+        (status, err)
+    }
+
+    /// W0: listed delivers; unlisted is dropped with one fixed 403 that does not
+    /// say which names exist; an edit takes effect on the very next message with
+    /// no restart; every way the file can be wrong denies.
+    #[tokio::test]
+    async fn recipient_allowlist_default_denies_and_is_read_on_every_delivery() {
+        let sk = FampSigningKey::from_bytes([70u8; 32]);
+        let from: Principal = "agent:hosta.test/oscar".parse().unwrap();
+        let peggy: Principal = "agent:hostb.test/peggy".parse().unwrap();
+        let mallory: Principal = "agent:hostb.test/mallory".parse().unwrap();
+        let mut keyring = Keyring::new();
+        keyring.pin_tofu(from.clone(), sk.verifying_key()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("recipients.json");
+        let (router, _broker) = router_with_allowlist(keyring, &list).await;
+        let post = |to: &Principal| {
+            let (router, bytes, to) = (router.clone(), ack_bytes(&sk, &from, to), to.clone());
+            async move { status_and_error(post_inbox(router, &to, bytes).await).await }
+        };
+
+        // 1. No allowlist file at all: default deny, even for a verified sender.
+        assert_eq!(
+            post(&peggy).await,
+            (StatusCode::FORBIDDEN, Some("recipient_not_allowed".into()))
+        );
+
+        // 2. Listed name is delivered; an unlisted one is refused identically.
+        write_allowlist(&list, r#"{"version":1,"names":["peggy"]}"#, 0o600);
+        assert_eq!(post(&peggy).await.0, StatusCode::ACCEPTED);
+        let refused = post(&mallory).await;
+        assert_eq!(
+            refused,
+            (StatusCode::FORBIDDEN, Some("recipient_not_allowed".into())),
+            "unlisted names must get the same fixed response as a missing list"
+        );
+
+        // 3. Edits apply without a restart, in both directions.
+        write_allowlist(&list, r#"{"version":1,"names":["mallory"]}"#, 0o600);
+        assert_eq!(post(&mallory).await.0, StatusCode::ACCEPTED);
+        assert_eq!(
+            post(&peggy).await.0,
+            StatusCode::FORBIDDEN,
+            "revoked at once"
+        );
+
+        // 4. A damaged, torn, over-permissive or foreign-format file fails closed.
+        for (text, mode) in [
+            ("{ this is not json", 0o600),
+            (r#"{"version":1,"names":["mallory","gua"#, 0o600),
+            (r#"{"version":1,"names":["mallory"],"extra":true}"#, 0o600),
+            (r#"{"version":1,"names":["mallory"]}"#, 0o666),
+        ] {
+            write_allowlist(&list, text, mode);
+            assert_eq!(
+                post(&mallory).await,
+                (StatusCode::FORBIDDEN, Some("recipient_not_allowed".into())),
+                "must fail closed for {text:?} mode {mode:o}"
+            );
+        }
+        // Control: restoring a good file restores delivery (the denials above were
+        // caused by the file, not by something else broken in the setup).
+        write_allowlist(&list, r#"{"version":1,"names":["mallory"]}"#, 0o600);
+        assert_eq!(post(&mallory).await.0, StatusCode::ACCEPTED);
+    }
+
+    /// External error bodies must not reveal the claimed principal, a key's
+    /// validity window, this host's clock, or whether a key exists: unpinned,
+    /// expired and revoked all look identical to the caller.
+    #[tokio::test]
+    async fn external_errors_reveal_nothing_and_key_states_are_indistinguishable() {
+        let principal: Principal = "agent:secret.test/hunter".parse().unwrap();
+        let cases = [
+            IngressError::UnpinnedKey {
+                principal: principal.clone(),
+            },
+            IngressError::ExpiredKey {
+                principal: principal.clone(),
+                valid_until: "2031-02-03T04:05:06Z".to_owned(),
+            },
+            IngressError::RevokedKey {
+                principal: principal.clone(),
+            },
+        ];
+        let mut seen = Vec::new();
+        for case in cases {
+            let resp = case.into_response();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            for secret in ["hunter", "secret.test", "2031-02-03"] {
+                assert!(!text.contains(secret), "{secret} leaked in {text}");
+            }
+            seen.push(text);
+        }
+        assert!(
+            seen.iter().all(|t| *t == seen[0]),
+            "unpinned/expired/revoked must be byte-identical externally: {seen:?}"
+        );
+        assert!(seen[0].contains("\"unpinned_key\""));
+
+        let stale = IngressError::StaleTimestamp {
+            ts: "2020-01-01T00:00:00Z".to_owned(),
+            now: "2026-11-23T12:34:56Z".to_owned(),
+            skew_secs: 300,
+        }
+        .into_response();
+        let text = String::from_utf8(
+            to_bytes(stale.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!text.contains("2026-11-23"), "server clock leaked: {text}");
+    }
+
+    // --- Release-1 follow-up: fail closed, full-principal keys, detached delivery ---
+
+    /// A gateway that was never given an allowlist delivers NOTHING. There is no
+    /// switch that turns the check off; unset means deny.
+    #[tokio::test]
+    async fn no_recipient_allowlist_means_deny_every_recipient() {
+        let sk = FampSigningKey::from_bytes([80u8; 32]);
+        let from: Principal = "agent:hosta.test/oscar".parse().unwrap();
+        let to: Principal = "agent:hostb.test/peggy".parse().unwrap();
+        let mut keyring = Keyring::new();
+        keyring.pin_tofu(from.clone(), sk.verifying_key()).unwrap();
+        let broker = LiveBroker::spawn().await;
+        let mut registry = GatewayRegistry::default();
+        registry
+            .back(&broker.sock, "oscar".to_owned())
+            .await
+            .unwrap();
+        // Default options: no allowlist configured.
+        let router = build_gateway_router(
+            Arc::new(Mutex::new(registry)),
+            Arc::new(keyring),
+            Arc::from("hostb.test"),
+            Arc::new(Mutex::new(IngressGuard::new())),
+            None,
+        );
+        let resp = post_inbox(router, &to, ack_bytes(&sk, &from, &to)).await;
+        assert_eq!(
+            status_and_error(resp).await,
+            (StatusCode::FORBIDDEN, Some("recipient_not_allowed".into()))
+        );
+    }
+
+    /// Replay and rate state are keyed on the FULL principal, as the keyring is. Two
+    /// computers that each have a sender called `oscar` must not share either.
+    #[tokio::test]
+    async fn same_named_senders_on_different_computers_do_not_share_replay_or_rate_state() {
+        let (sk_a, sk_c) = (
+            FampSigningKey::from_bytes([81u8; 32]),
+            FampSigningKey::from_bytes([82u8; 32]),
+        );
+        let a: Principal = "agent:hosta.test/oscar".parse().unwrap();
+        let c: Principal = "agent:hostc.test/oscar".parse().unwrap();
+        let to: Principal = "agent:hostb.test/peggy".parse().unwrap();
+        let mut keyring = Keyring::new();
+        keyring.pin_tofu(a.clone(), sk_a.verifying_key()).unwrap();
+        keyring.pin_tofu(c.clone(), sk_c.verifying_key()).unwrap();
+        let (router, _registry, _broker) =
+            router_with_backed_sender(keyring, "hostb.test", "oscar").await;
+        let ts = || Timestamp(crate::clock::now_canonical_utc());
+
+        // Replay: the same nonce from the other computer's `oscar` is a different sender.
+        let shared = "nonce-seen-from-a";
+        let first = post_inbox(
+            router.clone(),
+            &to,
+            ack_bytes_with_ts_and_nonce(&sk_a, &a, &to, ts(), shared),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let other = post_inbox(
+            router.clone(),
+            &to,
+            ack_bytes_with_ts_and_nonce(&sk_c, &c, &to, ts(), shared),
+        )
+        .await;
+        assert_eq!(
+            status_and_error(other).await.0,
+            StatusCode::ACCEPTED,
+            "a nonce used by agent:hosta.test/oscar must not block agent:hostc.test/oscar"
+        );
+
+        // Rate: A uses up its whole per-sender budget; C is unaffected.
+        for i in 0..crate::ingress_guard::RATE_LIMIT_MAX_PER_WINDOW {
+            let bytes = ack_bytes_with_ts_and_nonce(&sk_a, &a, &to, ts(), &format!("a-{i}"));
+            let resp = post_inbox(router.clone(), &to, bytes).await;
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                break;
+            }
+        }
+        let a_over = post_inbox(
+            router.clone(),
+            &to,
+            ack_bytes_with_ts_and_nonce(&sk_a, &a, &to, ts(), "a-over"),
+        )
+        .await;
+        assert_eq!(
+            a_over.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "control: A is limited"
+        );
+        let c_ok = post_inbox(
+            router,
+            &to,
+            ack_bytes_with_ts_and_nonce(&sk_c, &c, &to, ts(), "c-fresh"),
+        )
+        .await;
+        assert_eq!(
+            c_ok.status(),
+            StatusCode::ACCEPTED,
+            "A's rate budget must not limit a different computer's same-named sender"
+        );
+    }
+
+    fn count_in_tree(dir: &std::path::Path, needle: &str) -> usize {
+        let mut n = 0;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    n += count_in_tree(&path, needle);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    n += String::from_utf8_lossy(&bytes).matches(needle).count();
+                }
+            }
+        }
+        n
+    }
+
+    /// A valid envelope posted to the WRONG recipient URL is refused without using up
+    /// its nonce, so the correct delivery of the same envelope still goes through.
+    #[tokio::test]
+    async fn a_misaddressed_post_does_not_poison_the_nonce_of_the_correct_one() {
+        let sk = FampSigningKey::from_bytes([84u8; 32]);
+        let from: Principal = "agent:hosta.test/oscar".parse().unwrap();
+        let to: Principal = "agent:hostb.test/peggy".parse().unwrap();
+        let wrong: Principal = "agent:hostb.test/mallory".parse().unwrap();
+        let mut keyring = Keyring::new();
+        keyring.pin_tofu(from.clone(), sk.verifying_key()).unwrap();
+        let (router, _registry, _broker) =
+            router_with_backed_sender(keyring, "hostb.test", "oscar").await;
+        let bytes = ack_bytes(&sk, &from, &to);
+        let misrouted = post_inbox(router.clone(), &wrong, bytes.clone()).await;
+        assert_eq!(
+            status_and_error(misrouted).await,
+            (
+                StatusCode::BAD_REQUEST,
+                Some("misaddressed_recipient".into())
+            )
+        );
+        let right = post_inbox(router, &to, bytes).await;
+        assert_eq!(
+            right.status(),
+            StatusCode::ACCEPTED,
+            "the misrouted attempt must not have used up the nonce"
+        );
+    }
+
+    /// A request waits only `delivery_timeout` for the local bus (then 504), but the
+    /// delivery itself is never cancelled or dropped: it completes exactly once, also
+    /// when it had to wait for the sender's busy connection and when the request future
+    /// is dropped mid-delivery, and later deliveries are not poisoned. A stalled
+    /// delivery also must not park other requests.
+    #[tokio::test]
+    async fn a_slow_local_bus_gives_504_but_the_delivery_still_lands_once_and_nothing_is_poisoned()
+    {
+        const ID: &str = "01890a3b-2c4d-7e5f-8a1b-0c2d3e4f5a71";
+        let sk = FampSigningKey::from_bytes([83u8; 32]);
+        let from: Principal = "agent:hosta.test/oscar".parse().unwrap();
+        let to: Principal = "agent:hostb.test/peggy".parse().unwrap();
+        let mut keyring = Keyring::new();
+        keyring.pin_tofu(from.clone(), sk.verifying_key()).unwrap();
+        let broker = LiveBroker::spawn().await;
+        let mut registry = GatewayRegistry::default();
+        registry
+            .back(&broker.sock, "oscar".to_owned())
+            .await
+            .unwrap();
+        let registry = Arc::new(Mutex::new(registry));
+        let router = build_gateway_router_with(
+            registry.clone(),
+            Arc::new(keyring),
+            Arc::from("hostb.test"),
+            Arc::new(Mutex::new(IngressGuard::new())),
+            None,
+            RouterOptions {
+                recipient_allowlist: Some(crate::recipient_allowlist::test_allowlist()),
+                delivery_timeout: std::time::Duration::from_millis(300),
+                ..RouterOptions::default()
+            },
+        );
+        let tree = broker.tmp.path().to_path_buf();
+        let ts = || Timestamp(crate::clock::now_canonical_utc());
+        let send = |nonce: &'static str| {
+            let bytes = ack_bytes_with_ts_and_nonce(&sk, &from, &to, ts(), nonce);
+            (router.clone(), bytes)
+        };
+        let stall = std::time::Duration::from_millis(900);
+
+        // Baseline: how many times one delivered message shows up in the broker's files.
+        let (r, b) = send("baseline");
+        assert_eq!(post_inbox(r, &to, b).await.status(), StatusCode::ACCEPTED);
+        let one = count_in_tree(&tree, ID);
+        assert!(
+            one >= 1,
+            "control: a delivery must leave a trace in the broker's files"
+        );
+
+        // 1. A slow bus (lock held for 900 ms): the request answers 504 after ~300 ms.
+        registry.lock().await.set_test_delivery_delay(Some(stall));
+        let (r, b) = send("slow-1");
+        let started = std::time::Instant::now();
+        let resp = post_inbox(r, &to, b).await;
+        assert_eq!(
+            status_and_error(resp).await,
+            (StatusCode::GATEWAY_TIMEOUT, Some("delivery_timeout".into()))
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(800));
+        // 2. While that delivery still holds the sender's connection, another request
+        //    does not hang: it gives up after the same bound.
+        let (r, b) = send("blocked");
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_secs(5), post_inbox(r, &to, b))
+                .await
+                .expect("a busy connection must not park requests forever");
+        assert_eq!(
+            status_and_error(blocked).await,
+            (StatusCode::GATEWAY_TIMEOUT, Some("delivery_timeout".into()))
+        );
+        // 3. Neither delivery was cancelled or dropped: the first lands, and so does the
+        //    blocked one, whose nonce was already recorded (a 504 means "may still land",
+        //    never "lost"). Each lands exactly once.
+        let settle = |target: usize| {
+            let tree = tree.clone();
+            async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while count_in_tree(&tree, ID) < target && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                // Longer than one stall, so a duplicate would have shown up by now.
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                count_in_tree(&tree, ID)
+            }
+        };
+        assert_eq!(
+            settle(one * 3).await,
+            one * 3,
+            "both detached deliveries must complete, once each"
+        );
+
+        // 4. A request future dropped mid-delivery (client disconnect) still delivers.
+        let (r, b) = send("dropped");
+        let dropped =
+            tokio::time::timeout(std::time::Duration::from_millis(100), post_inbox(r, &to, b))
+                .await;
+        assert!(dropped.is_err(), "the request was dropped while waiting");
+        assert_eq!(
+            settle(one * 4).await,
+            one * 4,
+            "a dropped request must not cancel delivery"
+        );
+
+        // 5. The shared bus connection is not poisoned: the next delivery is correct.
+        registry.lock().await.set_test_delivery_delay(None);
+        let (r, b) = send("after");
+        assert_eq!(post_inbox(r, &to, b).await.status(), StatusCode::ACCEPTED);
+        assert_eq!(count_in_tree(&tree, ID), one * 5);
+    }
+
+    /// A gateway backs every peer, and each peer's egress loop long-polls the local bus
+    /// (`Await`, 1 s, expired on the broker's 1 s tick). A delivery from one peer must
+    /// not queue behind the OTHER peers' polls: on a 4-computer mesh (3 peers) it used
+    /// to take ~7-12 s and outlast the sender's 10 s client timeout, so the sender
+    /// reported a delivery that had in fact landed as failed.
+    #[tokio::test]
+    async fn a_delivery_does_not_wait_behind_other_peers_egress_polls() {
+        let sk = FampSigningKey::from_bytes([86u8; 32]);
+        let from: Principal = "agent:hosta.test/oscar".parse().unwrap();
+        let to: Principal = "agent:hostb.test/peggy".parse().unwrap();
+        let mut keyring = Keyring::new();
+        keyring.pin_tofu(from.clone(), sk.verifying_key()).unwrap();
+        let broker = LiveBroker::spawn().await;
+        let peers = ["oscar", "trent", "victor"];
+        let mut registry = GatewayRegistry::default();
+        for name in peers {
+            registry.back(&broker.sock, name.to_owned()).await.unwrap();
+        }
+        let registry = Arc::new(Mutex::new(registry));
+        let transport =
+            Arc::new(famp_transport_http::HttpTransport::new_client_only(None).unwrap());
+        let egress_key = FampSigningKey::from_bytes([87u8; 32]);
+        let loops: Vec<_> = peers
+            .iter()
+            .map(|name| {
+                tokio::spawn(crate::egress::run_egress(
+                    (*name).to_owned(),
+                    registry.clone(),
+                    "hostb.test".to_owned(),
+                    transport.clone(),
+                    FampSigningKey::from_bytes([87u8; 32]),
+                    egress_key.verifying_key(),
+                ))
+            })
+            .collect();
+        // Let every loop reach its long-poll.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let router = build_gateway_router_with(
+            registry.clone(),
+            Arc::new(keyring),
+            Arc::from("hostb.test"),
+            Arc::new(Mutex::new(IngressGuard::new())),
+            None,
+            RouterOptions {
+                recipient_allowlist: Some(crate::recipient_allowlist::test_allowlist()),
+                ..RouterOptions::default()
+            },
+        );
+        let mut worst = std::time::Duration::ZERO;
+        for i in 0..3 {
+            let started = std::time::Instant::now();
+            let resp = post_inbox(router.clone(), &to, ack_bytes(&sk, &from, &to)).await;
+            let took = started.elapsed();
+            eprintln!("delivery {i} with {} backed peers: {took:?}", peers.len());
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+            worst = worst.max(took);
+        }
+        for task in loops {
+            task.abort();
+        }
+        // Waiting on the sender's OWN poll is inherent (one bus connection per peer):
+        // at most a 1 s Await plus a 1 s broker tick. Queuing behind the other peers'
+        // polls is not.
+        assert!(
+            worst < std::time::Duration::from_secs(3),
+            "a delivery took {worst:?}; it must not wait behind other peers' polls"
+        );
+    }
+
+    /// With a peer address the source is that address (what the real server always
+    /// supplies); only a router driven without a socket falls back to `Unknown`.
+    #[test]
+    fn the_source_is_the_peer_address_when_the_server_supplies_one() {
+        let addr: SocketAddr = "100.64.0.5:50000".parse().unwrap();
+        assert_eq!(
+            source_of(Some(Extension(ConnectInfo(addr)))),
+            Source::Ip(addr.ip())
+        );
+        assert_eq!(source_of(None), Source::Unknown);
+    }
+
+    /// A client that sends part of a body and then stalls must be cut off with a
+    /// 408 rather than hold the request open, and the handler must never run.
+    #[tokio::test]
+    async fn a_stalled_request_body_is_cut_off_with_408_before_any_handler_runs() {
+        use futures_util::StreamExt as _;
+        let registry = Arc::new(Mutex::new(GatewayRegistry::default()));
+        let router = build_gateway_router_with(
+            registry.clone(),
+            Arc::new(Keyring::new()),
+            Arc::from("hostb.test"),
+            Arc::new(Mutex::new(IngressGuard::new())),
+            None,
+            RouterOptions {
+                body_timeout: std::time::Duration::from_millis(300),
+                ..RouterOptions::default()
+            },
+        );
+        let to: Principal = "agent:hostb.test/peggy".parse().unwrap();
+        let stalled = futures_util::stream::once(async {
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"{\"partial\":"))
+        })
+        .chain(futures_util::stream::pending());
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(inbox_uri(&to))
+            .body(axum::body::Body::from_stream(stalled))
+            .unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), router.oneshot(req))
+            .await
+            .expect("the stalled body must be cut off, not wait forever")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(registry.lock().await.names().count(), 0);
+    }
+
+    /// An unauthenticated caller who merely
+    /// CLAIMS a real peer's name must not be able to (a) burn that peer's
+    /// per-sender budget or (b) pre-record a nonce so the real message is later
+    /// rejected as a replay. Both used to happen: rate and replay were charged
+    /// before signature verification, keyed on the unauthenticated `from`.
+    #[tokio::test]
+    async fn junk_claiming_a_peers_name_cannot_burn_its_budget_or_poison_its_nonce() {
+        let real_sk = FampSigningKey::from_bytes([60u8; 32]);
+        let evil_sk = FampSigningKey::from_bytes([61u8; 32]);
+        let from: Principal = "agent:hosta.test/oscar".parse().unwrap();
+        let to: Principal = "agent:hostb.test/peggy".parse().unwrap();
+        let mut keyring = Keyring::new();
+        keyring
+            .pin_tofu(from.clone(), real_sk.verifying_key())
+            .unwrap();
+        let (router, _registry, _broker) =
+            router_with_backed_sender(keyring, "hostb.test", "oscar").await;
+        let poisoned_nonce = "nonce-the-attacker-learned";
+        let ts = || Timestamp(crate::clock::now_canonical_utc());
+
+        // More junk than the per-sender budget allows, all claiming `oscar`.
+        let junk = usize::try_from(crate::ingress_guard::RATE_LIMIT_MAX_PER_WINDOW).unwrap() + 20;
+        for i in 0..junk {
+            let nonce = if i == 0 {
+                poisoned_nonce.to_owned()
+            } else {
+                format!("junk-{i}")
+            };
+            let bytes = ack_bytes_with_ts_and_nonce(&evil_sk, &from, &to, ts(), &nonce);
+            let resp = post_inbox(router.clone(), &to, bytes).await;
+            let v: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(v["error"], "invalid_signature", "junk {i}");
+        }
+
+        // The real, correctly signed message reusing the attacker's nonce still lands.
+        let real = ack_bytes_with_ts_and_nonce(&real_sk, &from, &to, ts(), poisoned_nonce);
+        let resp = post_inbox(router.clone(), &to, real.clone()).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::ACCEPTED,
+            "junk burned the sender's budget or poisoned its nonce"
+        );
+
+        // Control: a genuine replay of the VERIFIED message is still caught.
+        let again = post_inbox(router, &to, real).await;
+        let v: Value =
+            serde_json::from_slice(&to_bytes(again.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(v["error"], "replayed_nonce");
     }
 
     /// Task 2 (17-02, INGR-02): the same signed envelope POSTed twice is

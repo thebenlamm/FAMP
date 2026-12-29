@@ -32,6 +32,11 @@ Full crate selection rationale, alternatives, version compatibility, and beginne
 **MCP tool surface changes:** When modifying `crates/famp/src/cli/mcp/server.rs` (tool schemas, tool descriptors, new tools), run `just install` before closing the PR. The installed binary at `~/.cargo/bin/famp` is what every agent session reads — `target/release/famp` is not the deployment target.
 <!-- GSD:conventions-end -->
 
+<!-- HAND-MAINTAINED (outside GSD marker regions on purpose — GSD sync will NOT touch this). -->
+## Learned Patterns
+
+- Tests/lint: never use **`cargo nextest`** (its list phase can hang). Use **`just lint`** and **`cargo test`**.
+
 ## Listen Mode
 
 Listen mode is ON BY DEFAULT for MCP `famp_register` calls (as of 2026-05-12). Agents auto-wake on Local-origin inbound messages without an explicit flag:
@@ -119,9 +124,9 @@ don't conflate them with the primitive layer.
 Before using Edit, Write, or other file-changing tools, start work through a GSD command so planning artifacts and execution context stay in sync.
 
 Use these entry points:
-- `/gsd:quick` for small fixes, doc updates, and ad-hoc tasks
-- `/gsd:debug` for investigation and bug fixing
-- `/gsd:execute-phase` for planned phase work
+- `/gsd-quick` for small fixes, doc updates, and ad-hoc tasks
+- `/gsd-debug` for investigation and bug fixing
+- `/gsd-execute-phase` for planned phase work
 
 Do not make direct repo edits outside a GSD workflow unless the user explicitly asks to bypass it.
 <!-- GSD:workflow-end -->
@@ -131,6 +136,6 @@ Do not make direct repo edits outside a GSD workflow unless the user explicitly 
 <!-- GSD:profile-start -->
 ## Developer Profile
 
-> Profile not yet configured. Run `/gsd:profile-user` to generate your developer profile.
+> Profile not yet configured. Run `/gsd-profile-user` to generate your developer profile.
 > This section is managed by `generate-claude-profile` -- do not edit manually.
 <!-- GSD:profile-end -->

@@ -202,6 +202,64 @@ just install-hooks
 just ci
 ```
 
+## Personal network (several of your own computers)
+
+One stable FAMP identity per computer, joined into a mesh over SSH. Read
+[docs/NETWORK-LIMITS.md](docs/NETWORK-LIMITS.md) first: it states what this does
+**not** do (no TLS client authentication, no auto-wake of remote messages).
+
+```bash
+famp network setup --host none      # this computer: identity, certificate, config, broker service (keys never leave it)
+famp connect --stage --dry-run host-a host-b   # print the exact ssh commands and files; run nothing
+famp connect --stage host-a host-b  # exchange PUBLIC cards, pin peers, write service files; start nothing
+famp network print-unit             # review what would run
+famp network firewall               # firewall rules to run BY HAND (FAMP never runs sudo)
+famp network enable                 # only now: start the gateway
+famp doctor                         # read-only checks: broker, config, permissions, certificates, reachability
+```
+
+`connect` prints every peer's `key_id` and then pins them in the same run, so to verify
+BEFORE anything is pinned, learn each key_id first (`famp network export` on that computer
+and read its key) and pass `--expect host-a=<key_id>`; a mismatch aborts before any trust is written. Add `--pairwise` to
+pin only this computer and each host (no mesh), and `--prune` to make each peer set
+exactly what the run defines (the old keyring is kept as `peers.keyring.bak`).
+Peers may deliver only to local names on the allowlist: `famp network allow <name>`,
+`deny <name>`, `list` (default deny; changes apply to the next message).
+
+Use `--host none` here: the default `--host auto` also edits your Claude Code / Codex
+configuration, which this workflow does not need (`connect` already passes it on remotes).
+
+### Build on a box from a git bundle
+
+For computers without a prebuilt binary. Every box builds the same commit itself.
+Prerequisites: a C toolchain and `cmake` (the build links `aws-lc-sys` through rustls).
+The plain commands (`scripts/famp-install-from-bundle.sh` is just these, in order):
+
+```bash
+# on a computer that has the repo
+git bundle create famp.bundle <tag>
+# copy famp.bundle to the box yourself, then on the box:
+git clone famp.bundle ~/famp-build && cd ~/famp-build
+git bundle verify ../famp.bundle     # verify needs a repository, so it runs after the clone
+git checkout --detach <tag> && git rev-parse HEAD     # must equal the published commit SHA
+nice -n 19 cargo build --release --locked -j2 -p famp -p famp-gateway
+sha256sum target/release/famp target/release/famp-gateway   # record these
+install -m 0755 target/release/famp target/release/famp-gateway ~/.cargo/bin/
+```
+
+A bundle that lists prerequisite commits (a range such as `v1.1.0-rc.2..<branch>`) cannot be
+cloned on its own. On a box that already has a checkout containing them:
+
+```bash
+git clone /path/to/existing/checkout ~/famp-build && cd ~/famp-build
+git bundle verify /path/to/famp.bundle
+git fetch /path/to/famp.bundle '+refs/tags/*:refs/tags/*' '+refs/heads/*:refs/remotes/bundle/*'
+git checkout --detach <commit-sha>      # then compare `git rev-parse HEAD` with the published SHA
+# ...and continue with the cargo build line above
+```
+
+The script does the same with `FAMP_LOCAL_REPO=/path/to/existing/checkout`.
+
 ## Upgrading
 
 If you installed FAMP previously and want the latest — re-install the binary,
@@ -227,7 +285,7 @@ resolver shim, not a compiled binary. Re-run the installer above and
 
 Then restart any open Claude Code windows — they pick up the new binary on next launch. A client that hits a not-yet-restarted long-lived daemon gets a version-skew (ProtocolMismatch) error telling it to run `famp daemon restart` (VER-01).
 
-**v1.1 bus protocol bumps (`BUS_PROTO_VERSION`, QUAR-10):** v1.1 adds fail-closed provenance stamping to every mailbox record (Phase 14, inbound-content-is-DATA quarantine), which changes the wire shape of `famp_inbox`'s reply. The version has moved **twice** during v1.1 — Phase 14 took it 1 → 2, and the native wake ping took it 2 → 3 for the `SetWakeAddr` frame. Read the current value from `BUS_PROTO_VERSION` in `crates/famp-bus/src/proto.rs`, never from this paragraph. Every bump is a **hard, by-design break**: a client on an older protocol cannot render the new reply shapes, so the broker refuses it at Hello rather than silently serving unmarked remote content to a client blind to it — graceful degradation here would BE the vulnerability the quarantine boundary exists to close. Upgrading requires both steps above: reinstall the client (`cargo install --path crates/famp`, or `just install` from a contributor checkout) **and** `famp daemon restart` to pick up the new broker. Skipping either half fails loudly with a `ProtocolMismatch` error naming both remedies — it does not silently degrade. Full detail: [docs/MIGRATION-v1.0-to-v1.1.md](docs/MIGRATION-v1.0-to-v1.1.md).
+**v1.1 bus protocol bump (`BUS_PROTO_VERSION` 1 → 2, QUAR-10):** v1.1 adds fail-closed provenance stamping to every mailbox record (Phase 14, inbound-content-is-DATA quarantine), which changes the wire shape of `famp_inbox`'s reply. This is a **hard, by-design break**: a pre-v1.1 client cannot render the new provenance stamp, so the broker refuses it at Hello rather than silently serving unmarked remote content to a client blind to it — graceful degradation here would BE the vulnerability the quarantine boundary exists to close. Upgrading requires both steps above: reinstall the client (`cargo install --path crates/famp`, or `just install` from a contributor checkout) **and** `famp daemon restart` to pick up the new broker. Skipping either half fails loudly with a `ProtocolMismatch` error naming both remedies — it does not silently degrade. Full detail: [docs/MIGRATION-v1.0-to-v1.1.md](docs/MIGRATION-v1.0-to-v1.1.md).
 
 ## When NOT to Use FAMP
 
