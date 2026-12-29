@@ -438,7 +438,11 @@ fn build_abort_fd(n: i32) -> Result<AsyncFd<OwnedFd>, CliError> {
         ))
     })?;
 
-    AsyncFd::new(owned).map_err(|e| {
+    // SAFETY: The descriptor was validated above and ownership moves into
+    // AsyncFd, keeping the same descriptor open for the registration lifetime.
+    #[allow(unsafe_code)]
+    let registered = unsafe { AsyncFd::register(owned) };
+    registered.map_err(|e| {
         CliError::Generic(format!(
             "failed to register --abort-on-fd {n} with the async reactor: {e}"
         ))
