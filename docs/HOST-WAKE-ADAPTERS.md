@@ -11,10 +11,15 @@ with listen enabled then arms FAMP in the background and returns
 a new turn and an active thread gets a steer. In both cases Codex receives a
 fixed notice and reads the actual messages through `famp_inbox`.
 
+Run the isolated acceptance probe with
+`python scripts/test-codex-native-wake.py target/debug/famp` after building FAMP
+and installing `websocket-client` in a Python virtual environment. It needs
+Codex CLI on PATH and runs a fake model and broker on private sockets.
+
 A registration with `listen:false` disables wake. If native wake cannot arm,
 FAMP can use the installed Stop hook. Inspect the active path with
-`famp inspect wake --identity <name>`. After a native wake failure, the hook
-can take over at its next invocation.
+`famp inspect wake --identity <name>`. Native wake retries temporary socket and broker failures. If the worker
+stops and releases its lock, the hook can take over at its next invocation.
 
 Codex can retain a thread after closing its window or switching with `/new`.
 A message during this grace period can start an unseen turn. Tests on Codex
