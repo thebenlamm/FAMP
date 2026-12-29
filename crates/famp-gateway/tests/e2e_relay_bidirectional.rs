@@ -32,7 +32,7 @@
 //!
 //! Both processes run on loopback, on the SAME host. Genuine
 //! cross-network NAT traversal remains UNPROVEN, and REACH-02 (real
-//! symmetric-NAT validation, blocked on Ben's carrier hotspot) stays
+//! symmetric-NAT validation) stays
 //! explicitly OPEN regardless of this test's outcome. This is carried
 //! forward as a clearly-marked pending item, the same pattern
 //! `crates/famp-gateway/tests/gateway_usage_doc_accuracy.rs` and Phase
