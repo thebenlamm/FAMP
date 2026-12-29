@@ -15,6 +15,7 @@
 //! Each message is a JSON-RPC 2.0 object. This server implements only
 //! `initialize`, `tools/list`, and `tools/call`.
 
+mod codex_wake;
 pub mod error_kind;
 pub mod server;
 pub mod session;

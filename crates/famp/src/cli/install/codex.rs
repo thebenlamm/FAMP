@@ -133,6 +133,15 @@ fn run_at_project_with_executable(
     )
     .ok();
 
+    let daemon_enabled = std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .and_then(|config| config.get("features")?.get("daemon_auto_start")?.as_bool())
+        == Some(true);
+    if !daemon_enabled {
+        writeln!(err, "  Native FAMP wake requires the shared Codex daemon. To enable it, set features.daemon_auto_start = true in {} and restart Codex. The Stop hook is available without that setting.", config_path.display()).ok();
+    }
+
     // Migration: remove legacy shell shim if present. Native helper is the
     // critical path; Claude/Grok still use the asset shim via their installers.
     await_hook::remove_shim(&await_shim_path)?;

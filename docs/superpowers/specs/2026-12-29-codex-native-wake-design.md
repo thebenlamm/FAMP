@@ -68,14 +68,14 @@ relevant mailbox. A newer wake during the inbox call stays pending. A failed or 
 offset-limited read does not clear the pending notice by default.
 
 Retry failures known to occur before submission with bounded backoff. After ambiguous
-submission, retry at most once while the same thread is idle, loaded and still owes a
-notice. Duplicate notices remain possible. Process exit can lose a pending notice because
+submission, release the wake lock and leave the mail available for inbox reads and
+Stop-hook fallback. Process exit can lose a pending notice because
 the broker may already have advanced the await cursor. Mail remains in the inbox.
 
 ### D4: turning on the shared server
 
-`famp install-codex` checks `daemon_auto_start`. If it is off, it explains what the setting does
-and asks before changing it. It never changes it silently. Without the shared server, everything
+`famp install-codex` checks `features.daemon_auto_start` and tells the user how to
+enable it when needed. The installer leaves the setting under the user’s control. Without the shared server, everything
 behaves as today, and `famp inspect wake` says native wake is off and why.
 
 ### D5: guarantees

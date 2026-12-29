@@ -333,6 +333,7 @@ where
 pub async fn run(local_root: std::path::PathBuf) -> Result<(), CliError> {
     let mut reader = BufReader::new(stdin());
     let mut out = stdout();
+    let mut native_wake = super::codex_wake::NativeWake::default();
 
     loop {
         let msg = match read_msg(&mut reader).await {
@@ -399,9 +400,16 @@ pub async fn run(local_root: std::path::PathBuf) -> Result<(), CliError> {
                     .cloned()
                     .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
 
-                let call_result = dispatch_tool(&local_root, &name, &input).await;
+                let call_result = dispatch_with_native_wake(
+                    &local_root,
+                    &name,
+                    &input,
+                    &params["_meta"],
+                    &mut native_wake,
+                )
+                .await;
                 match call_result {
-                    Ok(ref value) => ok_response(&id, &tool_result(value)),
+                    Ok(value) => ok_response(&id, &tool_result(&value)),
                     Err(tool_err) => {
                         let (kind, message) = tool_err.into_parts();
                         bus_error_response(&id, kind, &message)
@@ -428,10 +436,45 @@ pub async fn run(local_root: std::path::PathBuf) -> Result<(), CliError> {
         }
     }
 
+    native_wake.stop().await;
     Ok(())
 }
 
 // ── tool dispatcher ───────────────────────────────────────────────────────────
+
+async fn dispatch_with_native_wake(
+    local_root: &std::path::Path,
+    name: &str,
+    input: &serde_json::Value,
+    meta: &serde_json::Value,
+    native_wake: &mut super::codex_wake::NativeWake,
+) -> Result<serde_json::Value, ToolError> {
+    let changes_binding = matches!(name, "famp_register" | "famp_set_listen");
+    if changes_binding && super::codex_wake::is_subagent(meta) {
+        return Err(ToolError::new(
+            BusErrorKind::EnvelopeInvalid,
+            "A Codex subagent cannot register or change listen mode",
+        ));
+    }
+
+    let inbox_generation = native_wake.snapshot();
+    let mut value = dispatch_tool(local_root, name, input).await?;
+    if name == "famp_inbox" && input["since"].as_u64().unwrap_or(0) == 0 {
+        native_wake.inbox_read(inbox_generation);
+    }
+    if changes_binding {
+        native_wake.stop().await;
+        if value["listen_mode"] == true {
+            if let Some(identity) = super::session::active_identity().await {
+                if native_wake.arm(&identity, meta).await {
+                    value["wake_readiness"] = serde_json::json!("native");
+                    let _ = value.as_object_mut().map(|obj| obj.remove("warning"));
+                }
+            }
+        }
+    }
+    Ok(value)
+}
 
 async fn dispatch_tool(
     _local_root: &std::path::Path,

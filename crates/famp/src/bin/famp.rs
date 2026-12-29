@@ -33,6 +33,7 @@ use famp_transport as _;
 // silence unconditionally rather than `#[cfg(test)]`-gating them, mirroring
 // the `famp-keyring` precedent above.
 use famp_transport_http as _;
+use futures_util as _;
 use hex as _;
 use humantime as _;
 #[cfg(test)]
@@ -51,6 +52,7 @@ use tempfile as _;
 use thiserror as _;
 use time as _;
 use tokio as _;
+use tokio_tungstenite as _;
 use toml as _;
 use tower as _;
 use tower_http as _;

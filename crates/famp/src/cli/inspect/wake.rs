@@ -132,8 +132,25 @@ pub async fn run(args: InspectWakeArgs) -> Result<(), CliError> {
     } else {
         TriState::False
     };
-    let (wake_ready, reason, remediation) =
-        readiness(identity.listen_mode, holder_kind, &hook, parked);
+    let native = identity.listen_mode
+        && holder_pid.is_some()
+        && crate::cli::hook::lock::StopAwaitLock::native_holder(&args.identity) == holder_pid;
+    let (wake_ready, reason, remediation) = if native {
+        (
+            TriState::True,
+            "the MCP holder has armed native Codex wake".into(),
+            None,
+        )
+    } else {
+        let (readiness, reason, remediation) =
+            readiness(identity.listen_mode, holder_kind, &hook, parked);
+        let reason = if identity.listen_mode {
+            format!("native Codex wake is not armed; Stop hook fallback: {reason}")
+        } else {
+            reason
+        };
+        (readiness, reason, remediation)
+    };
 
     let report = WakeReport {
         identity: args.identity,
@@ -144,9 +161,9 @@ pub async fn run(args: InspectWakeArgs) -> Result<(), CliError> {
         broker_listen: identity.listen_mode,
         host_adapter: "codex",
         hook,
-        configured,
-        armed,
-        loaded,
+        configured: configured || native,
+        armed: if native { TriState::True } else { armed },
+        loaded: if native { TriState::True } else { loaded },
         parked,
         wake_ready,
         reason,
